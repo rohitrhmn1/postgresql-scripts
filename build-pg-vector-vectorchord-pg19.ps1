@@ -357,6 +357,15 @@ function Merge-LogFile {
     }
 }
 
+function Stop-ProcessTree {
+    # Never throws: the process may already be gone, and taskkill writes to stderr in that case.
+    param($Process)
+    if (-not $Process) { return }
+    try {
+        if (-not $Process.HasExited) { $null = & taskkill.exe /T /F /PID $Process.Id 2>$null }
+    } catch { }
+}
+
 function Invoke-Native {
     <#
       Runs an external program with a live spinner, elapsed time and the latest output line.
@@ -424,9 +433,7 @@ function Invoke-Native {
         $proc.WaitForExit()
         $exitCode = $proc.ExitCode
     } finally {
-        if ($proc -and -not $proc.HasExited) {
-            & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null
-        }
+        Stop-ProcessTree $proc
         if ($script:UI.Interactive) { Show-Cursor }
         $watch.Stop()
     }
@@ -1049,7 +1056,18 @@ function Get-GitExe {
 }
 
 function Invoke-CloneTag {
-    param([string]$Title, [string]$Repository, [string]$Tag, [string]$Directory, [string]$LogName)
+    param([string]$Title, [string]$Repository, [string]$Tag, [string]$Directory, [string]$LogName, [switch]$Reuse)
+    if ($Reuse -and (Test-Path -LiteralPath (Join-Path $Directory '.git'))) {
+        # keep an unchanged clone at the same tag, so earlier compiled output (cargo target folder) is reused
+        $cur   = Get-ToolOutput ('git -C "{0}" describe --tags --exact-match' -f $Directory)
+        $dirty = Get-ToolOutput ('git -C "{0}" status --porcelain --untracked-files=no' -f $Directory)
+        if ($cur -and ($cur.Trim() -eq $Tag) -and (-not $dirty)) {
+            $sha = Get-ToolOutput ('git -C "{0}" rev-parse --short HEAD' -f $Directory)
+            Write-Log ('Reusing the existing clone of {0} at {1}' -f $Repository, $Tag)
+            if (-not $sha) { $sha = 'unknown' }
+            return $sha
+        }
+    }
     Remove-Safe $Directory
     [void](Invoke-Native -Title $Title -FilePath (Get-GitExe) -LogName $LogName -ArgumentList @(
         '-c', 'advice.detachedHead=false', 'clone', '--quiet', '--depth', '1', '--branch', $Tag, $Repository, $Directory))
@@ -1148,7 +1166,7 @@ function Invoke-ResolveVersions {
 
     $pgvSha = Invoke-CloneTag -Title ('Cloning pgvector {0}' -f $pgvTag) -Repository $PG_VECTOR_REPOSITORY -Tag $pgvTag -Directory $pgvDir -LogName '03-clone-pgvector'
     Write-Item 'ok' ('pgvector source ready') ('{0} @ {1}' -f $pgvDir, $pgvSha)
-    $vcSha = Invoke-CloneTag -Title ('Cloning VectorChord {0}' -f $vcTag) -Repository $VECTORCHORD_REPOSITORY -Tag $vcTag -Directory $vcDir -LogName '03-clone-vchord'
+    $vcSha = Invoke-CloneTag -Title ('Cloning VectorChord {0}' -f $vcTag) -Repository $VECTORCHORD_REPOSITORY -Tag $vcTag -Directory $vcDir -LogName '03-clone-vchord' -Reuse
     Write-Item 'ok' ('VectorChord source ready') ('{0} @ {1}' -f $vcDir, $vcSha)
     $script:Versions['PgvectorDir'] = $pgvDir
     $script:Versions['PgvectorSha'] = $pgvSha
@@ -1429,9 +1447,9 @@ function Invoke-SmokeTest {
     $tree    = Join-Path $WorkDirFull 'pgtest'
     $data    = Join-Path $WorkDirFull 'pgtest-data'
     $bin     = Join-Path $tree 'bin'
-    $serverOut = Join-Path $script:LogDir '07-smoke-server.out.log'
-    $serverErr = Join-Path $script:LogDir '07-smoke-server.err.log'
-    $proc = $null
+    $serverLog = Join-Path $script:LogDir '07-smoke-server.log'
+    $pgCtl     = Join-Path $bin 'pg_ctl.exe'
+    $serverStarted = $false
     try {
         Remove-Safe $tree
         Remove-Safe $data
@@ -1454,15 +1472,21 @@ function Invoke-SmokeTest {
             '', '# smoke test settings',
             ('port = {0}' -f $port), "listen_addresses = '127.0.0.1'", "shared_preload_libraries = 'vchord'", 'fsync = off')
 
-        $proc = Start-Process -FilePath (Join-Path $bin 'postgres.exe') -ArgumentList @('-D', ('"{0}"' -f $data)) -PassThru -WindowStyle Hidden `
-            -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr
-        $null = $proc.Handle
-        if (-not (Wait-PgReady -BinDir $bin -Port $port -TimeoutSec 90 -Process $proc)) {
-            $hint = @('Server log: ' + $serverErr)
-            if ($proc.HasExited -and (Test-Path -LiteralPath $serverErr)) { $hint += (Get-Content -LiteralPath $serverErr -Tail 6) }
+        # pg_ctl (not postgres.exe) starts the server: it drops administrator rights, which postgres.exe refuses to run with
+        if (Test-IsAdmin) { Write-Item 'info' 'Running elevated' 'the server is started through pg_ctl, which drops the administrator rights' }
+        if (Test-Path -LiteralPath $serverLog) { Remove-Item -LiteralPath $serverLog -Force -ErrorAction SilentlyContinue }
+        $startWatch = [Diagnostics.Stopwatch]::StartNew()
+        $starter = Start-Process -FilePath $pgCtl -PassThru -WindowStyle Hidden -ArgumentList @(
+            'start', '-D', ('"{0}"' -f $data), '-l', ('"{0}"' -f $serverLog), '-w', '-t', '90')
+        $null = $starter.Handle
+        $starter.WaitForExit()
+        if ($starter.ExitCode -ne 0) {
+            $hint = @('Server log: ' + $serverLog)
+            if (Test-Path -LiteralPath $serverLog) { $hint += @(Get-Content -LiteralPath $serverLog -Tail 8) }
             Stop-Build 'The throw-away server did not start.' $hint
         }
-        Write-Item 'ok' ('Throw-away server running on port {0}' -f $port) 'vchord preloaded'
+        $serverStarted = $true
+        Write-Item 'ok' ('Throw-away server running on port {0}' -f $port) ('vchord preloaded, started in {0}' -f (Format-Elapsed $startWatch.Elapsed))
 
         $coreSql = Join-Path $WorkDirFull 'smoke-core.sql'
         Set-Content -LiteralPath $coreSql -Encoding ASCII -Value @(
@@ -1503,13 +1527,13 @@ function Invoke-SmokeTest {
             Write-Item 'info' 'The extensions load and work; check the log' $idx.LogFile
         }
     } finally {
-        if ($proc) {
-            $stopped = $false
+        if ($serverStarted) {
             try {
-                $null = & (Join-Path $bin 'pg_ctl.exe') stop -D $data -m fast -w -t 30 2>$null
-                $stopped = $proc.WaitForExit(20000)
+                $stopper = Start-Process -FilePath $pgCtl -PassThru -WindowStyle Hidden -ArgumentList @(
+                    'stop', '-D', ('"{0}"' -f $data), '-m', 'fast', '-w', '-t', '30')
+                $null = $stopper.Handle
+                [void]$stopper.WaitForExit(40000)
             } catch { }
-            if (-not $stopped) { & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null }
         }
         try {
             Remove-Safe $tree
