@@ -4,10 +4,11 @@
     Builds pgvector and VectorChord for PostgreSQL 19 on Windows x64 and packages the result.
 
 .DESCRIPTION
-    STAGE 2 of 6: configuration, console UI, logging, preflight checks and
+    STAGE 3 of 6: configuration, console UI, logging, preflight checks,
     dependency installation (Git, Visual Studio Build Tools, LLVM, Rust via winget),
-    x64 build environment import and PostgreSQL folder detection.
-    Later stages add version resolution, the two builds, packaging and a smoke test.
+    x64 build environment import, PostgreSQL folder detection, latest-tag resolution,
+    source clones, PostgreSQL-version support check and cargo-pgrx setup.
+    Later stages add the two builds, packaging and a smoke test.
 
     Run with -DemoUi first to preview the spinner and the failure output.
 
@@ -68,8 +69,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 $SCRIPT_TITLE   = 'pgvector + VectorChord builder'
-$SCRIPT_VERSION = '0.2.0 (stage 2 of 6)'
-$STAGE_DONE     = 2
+$SCRIPT_VERSION = '0.3.0 (stage 3 of 6)'
+$STAGE_DONE     = 3
 $global:LASTEXITCODE = 0
 $PG_TAG         = 'pg{0}' -f $POSTGRESQL_VERSION
 
@@ -961,6 +962,226 @@ function Invoke-Dependencies {
     Complete-Step
 }
 
+# ----------------------------------------------------- resolve versions ----
+$script:Versions = @{}
+
+function ConvertTo-VersionObject {
+    param([string]$Text)
+    $t = ($Text -replace '^[vV]', '').Trim()
+    $v = $null
+    if ([version]::TryParse($t, [ref]$v)) { return $v }
+    return $null
+}
+
+function Get-RemoteTags {
+    # Returns plain release tags (X.Y.Z with an optional leading v), newest first.
+    param([string]$Repository)
+    $env:GIT_TERMINAL_PROMPT = '0'
+    $out = Get-ToolOutput ('git ls-remote --tags --refs "{0}"' -f $Repository)
+    if (-not $out) {
+        Stop-Build ('Could not list the tags of {0}' -f $Repository) @(
+            'Check the internet connection and the repository URL at the top of the script.')
+    }
+    $tags = New-Object System.Collections.ArrayList
+    foreach ($line in ($out -split "`r?`n")) {
+        if ($line -match 'refs/tags/(v?\d+\.\d+\.\d+)\s*$') {
+            [void]$tags.Add([pscustomobject]@{ Tag = $Matches[1]; Ver = (ConvertTo-VersionObject $Matches[1]) })
+        }
+    }
+    return @($tags | Where-Object { $_.Ver } | Sort-Object -Property Ver -Descending)
+}
+
+function Get-LatestReleaseTag {
+    # Reads the redirect target of <repo>/releases/latest (it points at /releases/tag/<tag>).
+    param([string]$LatestUrl)
+    try {
+        [Net.ServicePointManager]::SecurityProtocol = [Net.ServicePointManager]::SecurityProtocol -bor [Net.SecurityProtocolType]::Tls12
+        $req = [Net.HttpWebRequest]::Create($LatestUrl)
+        $req.Method = 'HEAD'
+        $req.AllowAutoRedirect = $false
+        $req.UserAgent = 'pg-build-script'
+        $req.Timeout = 20000
+        $resp = $null
+        try { $resp = $req.GetResponse() } catch [Net.WebException] { $resp = $_.Exception.Response }
+        if (-not $resp) { return $null }
+        $loc = [string]$resp.Headers['Location']
+        $resp.Close()
+        if ($loc -match '/releases/tag/([^/?#]+)') { return [Uri]::UnescapeDataString($Matches[1]) }
+    } catch {
+        Write-Log ('Release lookup failed: {0}' -f $_.Exception.Message) 'WARN'
+    }
+    return $null
+}
+
+function Resolve-PgvectorTag {
+    $tags = Get-RemoteTags $PG_VECTOR_REPOSITORY
+    if ($tags.Count -eq 0) { Stop-Build ('No release tags found in {0}' -f $PG_VECTOR_REPOSITORY) }
+    if ($PG_VECTOR_VERSION -eq 'latest') { return $tags[0].Tag }
+    $want = ($PG_VECTOR_VERSION -replace '^[vV]', '')
+    $hit = $tags | Where-Object { ($_.Tag -replace '^[vV]', '') -eq $want } | Select-Object -First 1
+    if (-not $hit) { Stop-Build ('pgvector tag "{0}" does not exist.' -f $PG_VECTOR_VERSION) @('Newest tags: ' + (($tags | Select-Object -First 5 | ForEach-Object { $_.Tag }) -join ', ')) }
+    return $hit.Tag
+}
+
+function Resolve-VchordTag {
+    $tags = Get-RemoteTags $VECTORCHORD_REPOSITORY
+    if ($VECTORCHORD_VERSION -ne 'latest') {
+        $want = ($VECTORCHORD_VERSION -replace '^[vV]', '')
+        $hit = $tags | Where-Object { ($_.Tag -replace '^[vV]', '') -eq $want } | Select-Object -First 1
+        if (-not $hit) { Stop-Build ('VectorChord tag "{0}" does not exist.' -f $VECTORCHORD_VERSION) @('Newest tags: ' + (($tags | Select-Object -First 5 | ForEach-Object { $_.Tag }) -join ', ')) }
+        return $hit.Tag
+    }
+    $fromRelease = Get-LatestReleaseTag $VECTORCHORD_LATEST_URL
+    if ($fromRelease) {
+        $known = $tags | Where-Object { $_.Tag -eq $fromRelease } | Select-Object -First 1
+        if ($known) { return $known.Tag }
+        Write-Log ('Latest release tag "{0}" is not a plain X.Y.Z tag; using the newest tag instead.' -f $fromRelease) 'WARN'
+    }
+    if ($tags.Count -eq 0) { Stop-Build ('No release tags found in {0}' -f $VECTORCHORD_REPOSITORY) }
+    return $tags[0].Tag
+}
+
+function Get-GitExe {
+    $cmd = Get-Command git.exe -ErrorAction SilentlyContinue
+    if (-not $cmd) { Stop-Build 'git.exe was not found.' }
+    return $cmd.Source
+}
+
+function Invoke-CloneTag {
+    param([string]$Title, [string]$Repository, [string]$Tag, [string]$Directory, [string]$LogName)
+    Remove-Safe $Directory
+    [void](Invoke-Native -Title $Title -FilePath (Get-GitExe) -LogName $LogName -ArgumentList @(
+        '-c', 'advice.detachedHead=false', 'clone', '--quiet', '--depth', '1', '--branch', $Tag, $Repository, $Directory))
+    if (-not (Test-Path -LiteralPath $Directory)) { Stop-Build ('Clone failed: {0} was not created.' -f $Directory) }
+    $sha = Get-ToolOutput ('git -C "{0}" rev-parse --short HEAD' -f $Directory)
+    if (-not $sha) { $sha = 'unknown' }
+    return $sha
+}
+
+function Read-VchordManifest {
+    param([string]$Directory)
+    $file = Join-Path $Directory 'Cargo.toml'
+    if (-not (Test-Path -LiteralPath $file)) { Stop-Build ('Cargo.toml not found in {0}' -f $Directory) }
+    $text = Get-Content -LiteralPath $file -Raw
+    $m = [pscustomobject]@{ Version = ''; Pgrx = ''; RustVersion = ''; Features = @() }
+    if ($text -match '(?m)^\s*version\s*=\s*"([^"]+)"') { $m.Version = $Matches[1] }
+    if ($text -match '(?m)^\s*rust-version\s*=\s*"([^"]+)"') { $m.RustVersion = $Matches[1] }
+    if ($text -match '(?m)^\s*pgrx\s*=\s*"=?([^"]+)"') { $m.Pgrx = $Matches[1] }
+    elseif ($text -match '(?m)^\s*pgrx\s*=\s*\{[^}]*version\s*=\s*"=?([^"]+)"') { $m.Pgrx = $Matches[1] }
+    $feat = New-Object System.Collections.ArrayList
+    foreach ($fm in [regex]::Matches($text, '(?m)^\s*(pg\d+)\s*=')) { [void]$feat.Add($fm.Groups[1].Value) }
+    $m.Features = @($feat | Select-Object -Unique)
+    return $m
+}
+
+function Invoke-EnsureRustVersion {
+    param([string]$Required)
+    if (-not $Required) { return }
+    $need = ConvertTo-VersionObject $Required
+    $have = ConvertTo-VersionObject $script:Deps['Rust'].Version
+    if ((-not $need) -or (-not $have)) { return }
+    if ($have -ge $need) { Write-Item 'ok' ('Rust {0} meets the required {1}' -f $script:Deps['Rust'].Version, $Required); return }
+    Write-Item 'warn' ('Rust {0} is older than the required {1}' -f $script:Deps['Rust'].Version, $Required) 'updating'
+    $rustup = Get-RustupPath
+    if (-not $rustup) { Stop-Build 'rustup was not found, so Rust cannot be updated.' }
+    [void](Invoke-Native -Title 'Updating the stable Rust toolchain' -FilePath $rustup -ArgumentList @('update', 'stable') -LogName '03-rustup-update')
+    Update-SessionPath
+    $info = Get-RustInfo
+    if ((-not $info) -or ((ConvertTo-VersionObject $info.Version) -lt $need)) {
+        Stop-Build ('Rust is still older than {0} after updating.' -f $Required) @('Run "rustup update stable" in a new window, then run the script again.')
+    }
+    $script:Deps['Rust'] = $info
+    Write-Item 'ok' ('Rust {0}' -f $info.Version) 'updated'
+}
+
+function Get-CargoExe {
+    $cmd = Get-Command cargo.exe -ErrorAction SilentlyContinue
+    if (-not $cmd) { Stop-Build 'cargo.exe was not found.' @('Open a new PowerShell window and run the script again.') }
+    return $cmd.Source
+}
+
+function Invoke-EnsurePgrx {
+    param([string]$Version)
+    $cargo = Get-CargoExe
+    $env:CARGO_BUILD_JOBS = [string]$script:CargoJobs
+    $out = Get-ToolOutput 'cargo pgrx --version'
+    $have = ''
+    if ($out -and ($out -match '(\d+\.\d+\.\d+)')) { $have = $Matches[1] }
+    if ($have -eq $Version) {
+        Write-Item 'ok' ('cargo-pgrx {0}' -f $have) 'already installed'
+    } else {
+        if ($have) { Write-Item 'warn' ('cargo-pgrx {0} found, {1} required' -f $have, $Version) 'installing the required version' }
+        Write-Item 'info' 'Compiling cargo-pgrx; this can take 5 to 15 minutes on a small VM' ''
+        [void](Invoke-Native -Title ('Installing cargo-pgrx {0}' -f $Version) -FilePath $cargo -LogName '03-install-cargo-pgrx' `
+            -ArgumentList @('install', '--locked', 'cargo-pgrx', '--version', ('={0}' -f $Version), '--force'))
+        $out = Get-ToolOutput 'cargo pgrx --version'
+        if ((-not $out) -or ($out -notmatch [regex]::Escape($Version))) {
+            Stop-Build ('cargo-pgrx {0} is not usable after installing.' -f $Version) @('See the log: ' + (Join-Path $script:LogDir '03-install-cargo-pgrx.log'))
+        }
+        Write-Item 'ok' ('cargo-pgrx {0}' -f $Version) 'installed'
+    }
+    [void](Invoke-Native -Title ('Registering PostgreSQL {0} with pgrx' -f $POSTGRESQL_VERSION) -FilePath $cargo -LogName '03-pgrx-init' `
+        -ArgumentList @('pgrx', 'init', ('--{0}' -f $PG_TAG), $script:Deps['PgConfig']))
+    Write-Item 'ok' ('pgrx knows PostgreSQL {0}' -f $POSTGRESQL_VERSION) $script:Deps['PgConfig']
+}
+
+function Invoke-ResolveVersions {
+    Start-Step 'Resolve versions'
+
+    $pgvTag = Resolve-PgvectorTag
+    Write-Item 'ok' ('pgvector {0}' -f $pgvTag) 'latest tag'
+    $vcTag = Resolve-VchordTag
+    Write-Item 'ok' ('VectorChord {0}' -f $vcTag) 'latest release'
+    $script:Versions['PgvectorTag'] = $pgvTag
+    $script:Versions['VchordTag']   = $vcTag
+
+    if ($CheckOnly) {
+        Write-Item 'info' 'Check-only mode' 'not cloning or installing cargo-pgrx'
+        Complete-Step
+        return
+    }
+
+    if (-not (Test-Path -LiteralPath $WorkDirFull)) { [void](New-Item -ItemType Directory -Path $WorkDirFull -Force) }
+    $pgvDir = Join-Path $WorkDirFull 'pgvector'
+    $vcDir  = Join-Path $WorkDirFull 'vchord'
+
+    $pgvSha = Invoke-CloneTag -Title ('Cloning pgvector {0}' -f $pgvTag) -Repository $PG_VECTOR_REPOSITORY -Tag $pgvTag -Directory $pgvDir -LogName '03-clone-pgvector'
+    Write-Item 'ok' ('pgvector source ready') ('{0} @ {1}' -f $pgvDir, $pgvSha)
+    $vcSha = Invoke-CloneTag -Title ('Cloning VectorChord {0}' -f $vcTag) -Repository $VECTORCHORD_REPOSITORY -Tag $vcTag -Directory $vcDir -LogName '03-clone-vchord'
+    Write-Item 'ok' ('VectorChord source ready') ('{0} @ {1}' -f $vcDir, $vcSha)
+    $script:Versions['PgvectorDir'] = $pgvDir
+    $script:Versions['PgvectorSha'] = $pgvSha
+    $script:Versions['VchordDir']   = $vcDir
+    $script:Versions['VchordSha']   = $vcSha
+
+    # pgvector version from its control file (the tag is normally the same)
+    $ctl = Join-Path $pgvDir 'vector.control'
+    if (Test-Path -LiteralPath $ctl) {
+        $ctlText = Get-Content -LiteralPath $ctl -Raw
+        if ($ctlText -match "default_version\s*=\s*'([^']+)'") { $script:Versions['PgvectorVersion'] = $Matches[1] }
+    }
+
+    $mf = Read-VchordManifest $vcDir
+    if (-not $mf.Pgrx) {
+        Stop-Build 'Could not read the pgrx version from the VectorChord Cargo.toml.' @('The file layout may have changed; the script needs updating for this release.')
+    }
+    $script:Versions['VchordVersion'] = $mf.Version
+    $script:Versions['Pgrx']          = $mf.Pgrx
+    Write-Item 'ok' ('VectorChord {0} needs pgrx {1}' -f $mf.Version, $mf.Pgrx) ('rust >= {0}' -f $mf.RustVersion)
+
+    if ($mf.Features -notcontains $PG_TAG) {
+        $have = if ($mf.Features.Count -gt 0) { $mf.Features -join ', ' } else { 'none found' }
+        Stop-Build ('VectorChord {0} has no "{1}" feature, so it cannot be built for PostgreSQL {2} yet.' -f $vcTag, $PG_TAG, $POSTGRESQL_VERSION) @(
+            ('Features found: {0}' -f $have),
+            'Wait for a VectorChord release that supports this PostgreSQL version, or set $VECTORCHORD_VERSION to a tag that does.')
+    }
+    Write-Item 'ok' ('VectorChord supports PostgreSQL {0}' -f $POSTGRESQL_VERSION) ('feature "{0}" present' -f $PG_TAG)
+
+    Invoke-EnsureRustVersion $mf.RustVersion
+    Invoke-EnsurePgrx $mf.Pgrx
+    Complete-Step
+}
+
 # ---------------------------------------------------------------- demo ----
 function Invoke-UiDemo {
     $script:StepTotal = 2
@@ -1033,6 +1254,7 @@ try {
         Initialize-Logging
         Invoke-Preflight
         Invoke-Dependencies
+        Invoke-ResolveVersions
         Show-Summary
     }
 } catch {
