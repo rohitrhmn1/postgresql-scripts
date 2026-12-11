@@ -4,11 +4,12 @@
     Builds pgvector and VectorChord for PostgreSQL 19 on Windows x64 and packages the result.
 
 .DESCRIPTION
-    STAGE 3 of 6: configuration, console UI, logging, preflight checks,
+    STAGE 4 of 6: configuration, console UI, logging, preflight checks,
     dependency installation (Git, Visual Studio Build Tools, LLVM, Rust via winget),
     x64 build environment import, PostgreSQL folder detection, latest-tag resolution,
-    source clones, PostgreSQL-version support check and cargo-pgrx setup.
-    Later stages add the two builds, packaging and a smoke test.
+    source clones, PostgreSQL-version support check, cargo-pgrx setup and the pgvector
+    build (staged under the output folder; nothing is installed into PostgreSQL).
+    Later stages add the VectorChord build, packaging and a smoke test.
 
     Run with -DemoUi first to preview the spinner and the failure output.
 
@@ -69,8 +70,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 $SCRIPT_TITLE   = 'pgvector + VectorChord builder'
-$SCRIPT_VERSION = '0.3.0 (stage 3 of 6)'
-$STAGE_DONE     = 3
+$SCRIPT_VERSION = '0.4.0 (stage 4 of 6)'
+$STAGE_DONE     = 4
 $global:LASTEXITCODE = 0
 $PG_TAG         = 'pg{0}' -f $POSTGRESQL_VERSION
 
@@ -1182,6 +1183,74 @@ function Invoke-ResolveVersions {
     Complete-Step
 }
 
+# ------------------------------------------------------- build pgvector ----
+function Test-DllIsX64 {
+    param([string]$Dll)
+    $dumpbin = Get-Command dumpbin.exe -ErrorAction SilentlyContinue
+    if (-not $dumpbin) { return $null }          # cannot tell
+    $out = Get-ToolOutput ('dumpbin /headers "{0}"' -f $Dll)
+    if (-not $out) { return $null }
+    return ($out -match '8664 machine \(x64\)')
+}
+
+function Copy-ToFolder {
+    param([string]$Source, [string]$DestinationDir)
+    if (-not (Test-Path -LiteralPath $DestinationDir)) { [void](New-Item -ItemType Directory -Path $DestinationDir -Force) }
+    Copy-Item -LiteralPath $Source -Destination $DestinationDir -Force
+}
+
+function Invoke-BuildPgvector {
+    Start-Step 'Build pgvector'
+    $src = $script:Versions['PgvectorDir']
+    if ((-not $src) -or (-not (Test-Path -LiteralPath $src))) { Stop-Build 'The pgvector source folder is missing (stage 3 did not run).' }
+    if (-not (Test-Path -LiteralPath (Join-Path $src 'Makefile.win'))) {
+        Stop-Build 'Makefile.win was not found in the pgvector source.' @('This pgvector release may have changed its Windows build; the script needs updating.')
+    }
+    $nmake = Get-Command nmake.exe -ErrorAction SilentlyContinue
+    if (-not $nmake) { Stop-Build 'nmake.exe was not found.' }
+    if (-not $env:PGROOT) { Stop-Build 'PGROOT is not set.' }
+
+    [void](Invoke-Native -Title ('Compiling pgvector {0}' -f $script:Versions['PgvectorTag']) -FilePath $nmake.Source `
+        -WorkingDirectory $src -LogName '04-build-pgvector' -ArgumentList @('/nologo', '/F', 'Makefile.win'))
+
+    $dll = Join-Path $src 'vector.dll'
+    if (-not (Test-Path -LiteralPath $dll)) { Stop-Build 'vector.dll was not produced.' @('See the log: ' + (Join-Path $script:LogDir '04-build-pgvector.log')) }
+    $isX64 = Test-DllIsX64 $dll
+    if ($isX64 -eq $false) {
+        Stop-Build 'vector.dll is not a 64-bit (x64) DLL.' @('The compiler environment was not x64. Run the script again from a fresh 64-bit PowerShell window.')
+    }
+    $dllKb = [math]::Round((Get-Item -LiteralPath $dll).Length / 1KB)
+    if ($isX64) { Write-Item 'ok' 'vector.dll built' ('{0} KB, x64' -f $dllKb) } else { Write-Item 'warn' 'vector.dll built' ('{0} KB, architecture not verified (dumpbin missing)' -f $dllKb) }
+
+    # stage the files in the layout used inside the PostgreSQL install folder
+    $stageRoot = Join-Path (Join-Path $OutputDirFull $PG_TAG) ('pg-vector-{0}' -f $PG_TAG)
+    Remove-Safe $stageRoot
+    $libDir = Join-Path $stageRoot 'lib'
+    $extDir = Join-Path $stageRoot 'share\extension'
+    $incDir = Join-Path $stageRoot 'include\server\extension\vector'
+    Copy-ToFolder $dll $libDir
+    Copy-ToFolder (Join-Path $src 'vector.control') $extDir
+    $sqlFiles = @(Get-ChildItem -LiteralPath (Join-Path $src 'sql') -Filter 'vector--*.sql' -File)
+    if ($sqlFiles.Count -eq 0) { Stop-Build 'No vector--*.sql files were found after the build.' }
+    foreach ($f in $sqlFiles) { Copy-ToFolder $f.FullName $extDir }
+    $headerCount = 0
+    foreach ($h in @('halfvec.h', 'sparsevec.h', 'vector.h')) {
+        $hp = Join-Path $src ('src\' + $h)
+        if (Test-Path -LiteralPath $hp) { Copy-ToFolder $hp $incDir; $headerCount++ }
+    }
+    $current = ''
+    $ctl = Get-Content -LiteralPath (Join-Path $src 'vector.control') -Raw
+    if ($ctl -match "default_version\s*=\s*'([^']+)'") { $current = $Matches[1] }
+    if ($current -and (-not (Test-Path -LiteralPath (Join-Path $extDir ('vector--{0}.sql' -f $current))))) {
+        Stop-Build ('vector--{0}.sql is missing, but vector.control points to it.' -f $current)
+    }
+    $script:Versions['PgvectorStage']   = $stageRoot
+    $script:Versions['PgvectorVersion'] = $current
+    Write-Item 'ok' ('Staged pgvector {0}' -f $current) ('{0} SQL scripts, {1} headers' -f $sqlFiles.Count, $headerCount)
+    Write-Item 'ok' 'Staging folder' $stageRoot
+    Complete-Step
+}
+
 # ---------------------------------------------------------------- demo ----
 function Invoke-UiDemo {
     $script:StepTotal = 2
@@ -1255,6 +1324,7 @@ try {
         Invoke-Preflight
         Invoke-Dependencies
         Invoke-ResolveVersions
+        if (-not $CheckOnly) { Invoke-BuildPgvector }
         Show-Summary
     }
 } catch {
