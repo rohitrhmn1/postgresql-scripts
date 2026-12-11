@@ -6,7 +6,7 @@ PowerShell scripts that build PostgreSQL extensions on Windows x64, so you can c
 |---|---|---|
 | `build-pg-vector-vectorchord-pg19.ps1` | [pgvector](https://github.com/pgvector/pgvector) and [VectorChord](https://github.com/pgsty/vchord) | PostgreSQL 19, Windows x64 |
 
-> **Status: stage 2 of 6.** The script runs the progress display, the preflight checks, installs missing dependencies, loads the x64 build environment and locates your PostgreSQL folder. It does **not** build anything yet. Planned stages: version resolution, pgvector build, VectorChord build, packaging and smoke test.
+> **Status: stage 3 of 6.** The script runs the progress display, the preflight checks, installs missing dependencies, loads the x64 build environment, locates your PostgreSQL folder, resolves the latest pgvector and VectorChord tags, clones both and prepares `cargo-pgrx`. It does **not** build anything yet. Planned stages: pgvector build, VectorChord build, packaging and smoke test.
 
 All commands below are for **PowerShell** on Windows.
 
@@ -185,8 +185,8 @@ Get-ChildItem .\build\logs\build-*.log | Sort-Object LastWriteTime | Select-Obje
 | Stage | Content | State |
 |---|---|---|
 | 1 | Configuration, progress display, logging, preflight | done |
-| 2 | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust), load the x64 environment, find the PostgreSQL folder | written, being tested |
-| 3 | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support, install the matching `cargo-pgrx` | planned |
+| 2 | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust), load the x64 environment, find the PostgreSQL folder | done, verified |
+| 3 | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support, install the matching `cargo-pgrx` | written, being tested |
 | 4 | Build pgvector | planned |
 | 5 | Build VectorChord | planned |
 | 6 | Package zips, smoke test, summary and install commands | planned |
