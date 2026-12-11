@@ -6,7 +6,7 @@ PowerShell scripts that build PostgreSQL extensions on Windows x64, so you can c
 |---|---|---|
 | `build-pg-vector-vectorchord-pg19.ps1` | [pgvector](https://github.com/pgvector/pgvector) and [VectorChord](https://github.com/pgsty/vchord) | PostgreSQL 19, Windows x64 |
 
-> **Status: stage 1 of 6.** The script currently runs the progress display and the preflight checks only. It does **not** build anything yet. Planned stages: dependency install, version resolution, pgvector build, VectorChord build, packaging and smoke test.
+> **Status: stage 2 of 6.** The script runs the progress display, the preflight checks, installs missing dependencies, loads the x64 build environment and locates your PostgreSQL folder. It does **not** build anything yet. Planned stages: version resolution, pgvector build, VectorChord build, packaging and smoke test.
 
 All commands below are for **PowerShell** on Windows.
 
@@ -17,8 +17,23 @@ All commands below are for **PowerShell** on Windows.
 - Windows 10 or 11, 64-bit
 - Windows PowerShell 5.1 (built in) or PowerShell 7, **64-bit** (not the "(x86)" entry)
 - Internet access
-- At least 20 GB free on the drive used for the work folder (default `C:\bld`)
+- `winget` (App Installer), which is included with current Windows 11. The script uses it to install missing tools
+- At least 20 GB free on the drive used for the work folder (default `C:\bld`). The tool installs add roughly 10 to 12 GB more
 - Recommended: 8 GB RAM or more (the VectorChord link step is memory hungry)
+- A **PostgreSQL 19 folder with headers**: the Windows x64 binaries zip, extracted to `C:\pg19`. It must contain `bin\pg_config.exe`, `include\server\postgres.h` and `lib\postgres.lib`. The script does not download it
+
+### What stage 2 installs (only when missing)
+
+| Tool | winget package |
+|---|---|
+| Git | `Git.Git` |
+| Visual Studio Build Tools 2022 with the C++ workload | `Microsoft.VisualStudio.2022.BuildTools` |
+| LLVM (clang and libclang) | `LLVM.LLVM` |
+| Rust (rustup, then the stable MSVC toolchain) | `Rustlang.Rustup` |
+
+Windows may show a permission prompt (UAC) for each installer. Accept it. Visual Studio Build Tools is a multi-GB download and can take 10 to 20 minutes. If Windows reports a pending restart afterwards, restart and run the script again.
+
+The script never changes your PATH permanently. It loads the compiler environment (`vcvars64.bat`) into its own session, so you can start it from any PowerShell window.
 
 ---
 
@@ -68,6 +83,7 @@ Unblock-File .\build-pg-vector-vectorchord-pg19.ps1
 | Switch | Effect |
 |---|---|
 | `-DemoUi` | Show a short demo of the spinner and the failure output, then exit |
+| `-CheckOnly` | Report missing dependencies, but do not install anything |
 | `-Clean` | Remove this script's earlier work and output folders first |
 | `-Ascii` | Use plain ASCII symbols if the default ones render as broken characters |
 | `-NoColor` | Turn off colors |
@@ -76,6 +92,9 @@ Unblock-File .\build-pg-vector-vectorchord-pg19.ps1
 Examples:
 
 ```powershell
+# see what is missing without installing anything
+powershell -NoProfile -ExecutionPolicy Bypass -File .\build-pg-vector-vectorchord-pg19.ps1 -CheckOnly
+
 # start from a clean state
 powershell -NoProfile -ExecutionPolicy Bypass -File .\build-pg-vector-vectorchord-pg19.ps1 -Clean
 
@@ -152,6 +171,12 @@ Get-ChildItem .\build\logs\build-*.log | Sort-Object LastWriteTime | Select-Obje
 | No spinner, only occasional progress lines | Output is redirected, or the script is not running in a normal console window. Run it directly in a PowerShell window |
 | `Only N GB free on the work drive` | Free space or set `$WORK_DIR` to a folder on a bigger drive |
 | Path-length warning | Set `$WORK_DIR` to a short path such as `C:\bld` |
+| `winget is not available` | Install "App Installer" from the Microsoft Store, or install the missing tool by hand |
+| An installer was declined or never appeared | Run the script again and accept the UAC prompt. Check `build\logs\02-install-*.log` |
+| `Windows reports a pending restart` | Restart the computer, then run the script again |
+| `A PostgreSQL 19 folder with headers and postgres.lib was not found` | Extract the PostgreSQL 19 Windows x64 binaries zip, copy the `pgsql` folder to `C:\pg19`, or set `$POSTGRESQL_ROOT` |
+| `The MSVC compiler (cl.exe) is not an x64 compiler` | Run from a normal 64-bit PowerShell window |
+| `The Windows SDK libraries (kernel32.lib) were not found` | Add a "Windows 11 SDK" component in the Visual Studio Installer |
 
 ---
 
@@ -160,8 +185,8 @@ Get-ChildItem .\build\logs\build-*.log | Sort-Object LastWriteTime | Select-Obje
 | Stage | Content | State |
 |---|---|---|
 | 1 | Configuration, progress display, logging, preflight | done |
-| 2 | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust, cargo-pgrx), PostgreSQL path detection | planned |
-| 3 | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support | planned |
+| 2 | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust), load the x64 environment, find the PostgreSQL folder | written, being tested |
+| 3 | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support, install the matching `cargo-pgrx` | planned |
 | 4 | Build pgvector | planned |
 | 5 | Build VectorChord | planned |
 | 6 | Package zips, smoke test, summary and install commands | planned |
