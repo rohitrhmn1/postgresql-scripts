@@ -4,12 +4,12 @@
     Builds pgvector and VectorChord for PostgreSQL 19 on Windows x64 and packages the result.
 
 .DESCRIPTION
-    STAGE 4 of 6: configuration, console UI, logging, preflight checks,
-    dependency installation (Git, Visual Studio Build Tools, LLVM, Rust via winget),
-    x64 build environment import, PostgreSQL folder detection, latest-tag resolution,
-    source clones, PostgreSQL-version support check, cargo-pgrx setup and the pgvector
-    build (staged under the output folder; nothing is installed into PostgreSQL).
-    Later stages add the VectorChord build, packaging and a smoke test.
+    Builds pgvector and VectorChord for one PostgreSQL major version on Windows x64:
+    preflight checks, dependency installation (Git, Visual Studio Build Tools, LLVM,
+    Rust via winget), x64 build environment, PostgreSQL folder detection, latest-tag
+    resolution, source clones, PostgreSQL-version support check, cargo-pgrx setup,
+    both builds, packaging into two zip files, a smoke test on a throw-away copy of
+    PostgreSQL, and install instructions. Nothing is installed into your PostgreSQL.
 
     Run with -DemoUi first to preview the spinner and the failure output.
 
@@ -70,8 +70,8 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 $SCRIPT_TITLE   = 'pgvector + VectorChord builder'
-$SCRIPT_VERSION = '0.4.0 (stage 4 of 6)'
-$STAGE_DONE     = 4
+$SCRIPT_VERSION = '1.0.0'
+$STAGE_DONE     = 6
 $global:LASTEXITCODE = 0
 $PG_TAG         = 'pg{0}' -f $POSTGRESQL_VERSION
 
@@ -1251,6 +1251,293 @@ function Invoke-BuildPgvector {
     Complete-Step
 }
 
+# ---------------------------------------------------- build VectorChord ----
+function Invoke-BuildVectorChord {
+    Start-Step 'Build VectorChord'
+    $src = $script:Versions['VchordDir']
+    if ((-not $src) -or (-not (Test-Path -LiteralPath $src))) { Stop-Build 'The VectorChord source folder is missing (stage 3 did not run).' }
+    $cargo = Get-CargoExe
+
+    $env:PG_CONFIG        = $script:Deps['PgConfig']
+    $env:CARGO_BUILD_JOBS = [string]$script:CargoJobs
+    if ($script:Deps.ContainsKey('Llvm')) { $env:LIBCLANG_PATH = $script:Deps['Llvm'].Bin }
+    Remove-Safe (Join-Path $src 'build')
+
+    $buildArgs = @('run', '--locked', '-p', 'xtask', '--', 'build')
+    $title = 'Compiling VectorChord {0}' -f $script:Versions['VchordTag']
+    Write-Item 'info' 'Release build with link-time optimization' 'about 10 to 25 minutes on a small VM'
+    $script:Versions['VchordProfile'] = 'release (fat LTO)'
+    $r = Invoke-Native -Title $title -FilePath $cargo -WorkingDirectory $src -LogName '05-build-vchord' -ArgumentList $buildArgs -AllowFailure
+    if ($r.ExitCode -ne 0) {
+        Write-Item 'warn' 'The standard build failed (often a lack of memory)' 'retrying with a lighter link profile'
+        Write-Log ('First attempt failed; see {0}' -f $r.LogFile) 'WARN'
+        $env:CARGO_PROFILE_RELEASE_LTO            = 'thin'
+        $env:CARGO_PROFILE_RELEASE_CODEGEN_UNITS  = '16'
+        $script:Versions['VchordProfile'] = 'release (thin LTO, 16 codegen units)'
+        try {
+            $r = Invoke-Native -Title ($title + ' (light profile)') -FilePath $cargo -WorkingDirectory $src -LogName '05-build-vchord-light' -ArgumentList $buildArgs
+        } finally {
+            Remove-Item Env:\CARGO_PROFILE_RELEASE_LTO -ErrorAction SilentlyContinue
+            Remove-Item Env:\CARGO_PROFILE_RELEASE_CODEGEN_UNITS -ErrorAction SilentlyContinue
+        }
+    }
+
+    $dll    = Join-Path $src 'build\pkglibdir\vchord.dll'
+    $extSrc = Join-Path $src 'build\sharedir\extension'
+    if (-not (Test-Path -LiteralPath $dll)) {
+        Stop-Build 'vchord.dll was not produced.' @('Expected: ' + $dll, 'See the log: ' + $r.LogFile)
+    }
+    if (-not (Test-Path -LiteralPath (Join-Path $extSrc 'vchord.control'))) { Stop-Build 'vchord.control was not produced.' @('Expected in: ' + $extSrc) }
+    $isX64 = Test-DllIsX64 $dll
+    if ($isX64 -eq $false) { Stop-Build 'vchord.dll is not a 64-bit (x64) DLL.' }
+    $dllMb = [math]::Round((Get-Item -LiteralPath $dll).Length / 1MB, 1)
+    if ($isX64) { Write-Item 'ok' 'vchord.dll built' ('{0} MB, x64, {1}' -f $dllMb, $script:Versions['VchordProfile']) }
+    else { Write-Item 'warn' 'vchord.dll built' ('{0} MB, architecture not verified (dumpbin missing)' -f $dllMb) }
+
+    $stageRoot = Join-Path (Join-Path $OutputDirFull $PG_TAG) ('pg-vectorchord-{0}' -f $PG_TAG)
+    Remove-Safe $stageRoot
+    $libDir = Join-Path $stageRoot 'lib'
+    $extDir = Join-Path $stageRoot 'share\extension'
+    foreach ($d in @(Get-ChildItem -LiteralPath (Join-Path $src 'build\pkglibdir') -Filter '*.dll' -File)) { Copy-ToFolder $d.FullName $libDir }
+    $extFiles = @(Get-ChildItem -LiteralPath $extSrc -File)
+    foreach ($f in $extFiles) { Copy-ToFolder $f.FullName $extDir }
+    $sqlCount = @($extFiles | Where-Object { $_.Name -like 'vchord--*.sql' }).Count
+    if ($sqlCount -eq 0) { Stop-Build 'No vchord--*.sql files were produced.' }
+
+    $current = ''
+    $ctl = Get-Content -LiteralPath (Join-Path $extSrc 'vchord.control') -Raw
+    if ($ctl -match "default_version\s*=\s*'([^']+)'") { $current = $Matches[1] }
+    if ($current -and (-not (Test-Path -LiteralPath (Join-Path $extDir ('vchord--{0}.sql' -f $current))))) {
+        Stop-Build ('vchord--{0}.sql is missing, but vchord.control points to it.' -f $current)
+    }
+    $script:Versions['VchordStage']   = $stageRoot
+    $script:Versions['VchordVersion'] = $current
+    Write-Item 'ok' ('Staged VectorChord {0}' -f $current) ('{0} SQL scripts' -f $sqlCount)
+    Write-Item 'ok' 'Staging folder' $stageRoot
+    Complete-Step
+}
+
+# ----------------------------------------------------------- package ----
+function New-ZipFromFolder {
+    param([string]$Folder, [string]$ZipPath)
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    if (Test-Path -LiteralPath $ZipPath) { Remove-Item -LiteralPath $ZipPath -Force }
+    [IO.Compression.ZipFile]::CreateFromDirectory($Folder, $ZipPath, [IO.Compression.CompressionLevel]::Optimal, $false)
+}
+
+function Get-InstallText {
+    $pgRoot = $script:Deps['PgRoot']
+    $text = @'
+Install on the PostgreSQL __VER__ server (Windows PowerShell, run as Administrator)
+
+1. Copy pg-vector-__TAG__.zip and pg-vectorchord-__TAG__.zip to the server.
+
+2. Stop the PostgreSQL service (the DLLs are locked while it runs):
+     Stop-Service <your-postgresql-service-name>
+
+3. Extract both zips into the PostgreSQL install folder (the one that holds bin, lib and share):
+     $PG = '__ROOT__'     # change this to your folder
+     Expand-Archive .\pg-vector-__TAG__.zip -DestinationPath $PG -Force
+     Expand-Archive .\pg-vectorchord-__TAG__.zip -DestinationPath $PG -Force
+
+4. Start the service. In psql, as a superuser:
+     ALTER SYSTEM SET shared_preload_libraries = 'vchord';   -- keep any libraries already listed
+   Restart the service once if you changed that setting.
+
+5. In each database that should use them:
+     CREATE EXTENSION IF NOT EXISTS vector;
+     CREATE EXTENSION IF NOT EXISTS vchord CASCADE;
+   If the extensions already exist there (an upgrade), run this instead:
+     ALTER EXTENSION vector UPDATE;
+     ALTER EXTENSION vchord UPDATE;
+   Check the VectorChord release notes: an upgrade can call for rebuilding vchordrq indexes.
+'@
+    $text = $text.Replace('__VER__', [string]$POSTGRESQL_VERSION).Replace('__TAG__', $PG_TAG).Replace('__ROOT__', [string]$pgRoot)
+    return $text
+}
+
+function Invoke-Package {
+    Start-Step 'Package'
+    $pgvStage = $script:Versions['PgvectorStage']
+    $vcStage  = $script:Versions['VchordStage']
+    if ((-not $pgvStage) -or (-not $vcStage)) { Stop-Build 'The staged build folders are missing.' }
+    $outRoot = Join-Path $OutputDirFull $PG_TAG
+    $files = New-Object System.Collections.ArrayList
+    foreach ($item in @(
+        @{ Stage = $pgvStage; Zip = (Join-Path $OutputDirFull ('pg-vector-{0}.zip' -f $PG_TAG)) },
+        @{ Stage = $vcStage;  Zip = (Join-Path $OutputDirFull ('pg-vectorchord-{0}.zip' -f $PG_TAG)) })) {
+        New-ZipFromFolder $item.Stage $item.Zip
+        $fi = Get-Item -LiteralPath $item.Zip
+        $hash = (Get-FileHash -LiteralPath $item.Zip -Algorithm SHA256).Hash.ToLowerInvariant()
+        [void]$files.Add([ordered]@{ name = $fi.Name; bytes = $fi.Length; sha256 = $hash })
+        Write-Item 'ok' $fi.Name ('{0:N1} MB' -f ($fi.Length / 1MB))
+    }
+    $script:Versions['Zips'] = $files
+
+    $pgText = ''
+    $pgOut = & $env:PG_CONFIG --version 2>$null
+    if ($pgOut) { $pgText = ("$pgOut").Trim() }
+    $info = [ordered]@{
+        script_version = $SCRIPT_VERSION
+        built_at       = (Get-Date).ToString('s')
+        postgresql     = [ordered]@{ version = $pgText; root = $script:Deps['PgRoot'] }
+        pgvector       = [ordered]@{ tag = $script:Versions['PgvectorTag']; version = $script:Versions['PgvectorVersion']; commit = $script:Versions['PgvectorSha'] }
+        vectorchord    = [ordered]@{ tag = $script:Versions['VchordTag']; version = $script:Versions['VchordVersion']; commit = $script:Versions['VchordSha']
+                                     pgrx = $script:Versions['Pgrx']; build_profile = $script:Versions['VchordProfile'] }
+        rust           = $script:Deps['Rust'].Version
+        files          = $files
+    }
+    $infoPath = Join-Path $outRoot 'build-info.json'
+    Set-Content -LiteralPath $infoPath -Encoding ASCII -Value ($info | ConvertTo-Json -Depth 6)
+    $installPath = Join-Path $outRoot ('INSTALL-{0}.txt' -f $PG_TAG)
+    Set-Content -LiteralPath $installPath -Encoding ASCII -Value (Get-InstallText)
+    $script:Versions['InstallFile'] = $installPath
+    Write-Item 'ok' 'build-info.json and install instructions written' $outRoot
+    Complete-Step
+}
+
+# -------------------------------------------------------- smoke test ----
+function Wait-PgReady {
+    param([string]$BinDir, [int]$Port, [int]$TimeoutSec, $Process)
+    $isReady = Join-Path $BinDir 'pg_isready.exe'
+    $deadline = (Get-Date).AddSeconds($TimeoutSec)
+    while ((Get-Date) -lt $deadline) {
+        if ($Process.HasExited) { return $false }
+        $null = & $isReady -h 127.0.0.1 -p $Port 2>$null
+        if ($LASTEXITCODE -eq 0) { return $true }
+        Start-Sleep -Seconds 1
+    }
+    return $false
+}
+
+function Get-FirstErrorLine {
+    param([string]$LogFile)
+    if (-not (Test-Path -LiteralPath $LogFile)) { return '' }
+    $hit = Select-String -LiteralPath $LogFile -Pattern 'ERROR|FATAL' -SimpleMatch:$false | Select-Object -First 1
+    if ($hit) { return $hit.Line.Trim() }
+    return ''
+}
+
+function Invoke-SmokeTest {
+    Start-Step 'Smoke test'
+    if ($SkipTest) {
+        Write-Item 'info' 'Skipped' '-SkipTest'
+        Complete-Step
+        return
+    }
+    $port    = $SMOKE_TEST_PORT
+    $tree    = Join-Path $WorkDirFull 'pgtest'
+    $data    = Join-Path $WorkDirFull 'pgtest-data'
+    $bin     = Join-Path $tree 'bin'
+    $serverOut = Join-Path $script:LogDir '07-smoke-server.out.log'
+    $serverErr = Join-Path $script:LogDir '07-smoke-server.err.log'
+    $proc = $null
+    try {
+        Remove-Safe $tree
+        Remove-Safe $data
+        # throw-away copy of the PostgreSQL folder, so the real install is never touched
+        Write-Item 'info' 'Copying a throw-away PostgreSQL folder' 'skipping pgAdmin, docs and data; this takes a moment'
+        [void](New-Item -ItemType Directory -Path $tree -Force)
+        foreach ($child in @(Get-ChildItem -LiteralPath $script:Deps['PgRoot'] -Force)) {
+            if ($child.Name -match '^(pgAdmin.*|doc|symbols|StackBuilder|data)$') { continue }
+            Copy-Item -LiteralPath $child.FullName -Destination $tree -Recurse -Force
+        }
+        if (-not (Test-Path -LiteralPath (Join-Path $bin 'initdb.exe'))) { Stop-Build 'The throw-away copy has no bin\initdb.exe.' @('Source: ' + $script:Deps['PgRoot']) }
+        foreach ($st in @($script:Versions['PgvectorStage'], $script:Versions['VchordStage'])) {
+            Copy-Item -Path (Join-Path $st '*') -Destination $tree -Recurse -Force
+        }
+        Write-Item 'ok' 'Extension files overlaid on the throw-away copy' 'same layout as the real install'
+
+        [void](Invoke-Native -Title 'Creating a throw-away database cluster' -FilePath (Join-Path $bin 'initdb.exe') -LogName '07-smoke-initdb' `
+            -ArgumentList @('-D', $data, '-U', 'postgres', '-A', 'trust', '-E', 'UTF8', '--locale=C'))
+        Add-Content -LiteralPath (Join-Path $data 'postgresql.conf') -Encoding ASCII -Value @(
+            '', '# smoke test settings',
+            ('port = {0}' -f $port), "listen_addresses = '127.0.0.1'", "shared_preload_libraries = 'vchord'", 'fsync = off')
+
+        $proc = Start-Process -FilePath (Join-Path $bin 'postgres.exe') -ArgumentList @('-D', ('"{0}"' -f $data)) -PassThru -WindowStyle Hidden `
+            -RedirectStandardOutput $serverOut -RedirectStandardError $serverErr
+        $null = $proc.Handle
+        if (-not (Wait-PgReady -BinDir $bin -Port $port -TimeoutSec 90 -Process $proc)) {
+            $hint = @('Server log: ' + $serverErr)
+            if ($proc.HasExited -and (Test-Path -LiteralPath $serverErr)) { $hint += (Get-Content -LiteralPath $serverErr -Tail 6) }
+            Stop-Build 'The throw-away server did not start.' $hint
+        }
+        Write-Item 'ok' ('Throw-away server running on port {0}' -f $port) 'vchord preloaded'
+
+        $coreSql = Join-Path $WorkDirFull 'smoke-core.sql'
+        Set-Content -LiteralPath $coreSql -Encoding ASCII -Value @(
+            'CREATE EXTENSION vector;',
+            'CREATE EXTENSION vchord CASCADE;',
+            "SELECT 'RESULT versions ' || (SELECT string_agg(extname || ' ' || extversion, ', ' ORDER BY extname) FROM pg_extension WHERE extname IN ('vector', 'vchord'));",
+            "SELECT 'RESULT distance ' || ('[1,2,3]'::vector <-> '[4,5,6]'::vector)::text;",
+            "SELECT 'RESULT preload ' || current_setting('shared_preload_libraries');")
+        $psql = Join-Path $bin 'psql.exe'
+        $psqlBase = @('-X', '-q', '-t', '-A', '-v', 'ON_ERROR_STOP=1', '-h', '127.0.0.1', '-p', [string]$port, '-U', 'postgres', '-d', 'postgres')
+        $core = Invoke-Native -Title 'CREATE EXTENSION vector and vchord' -FilePath $psql -LogName '07-smoke-core' -ArgumentList ($psqlBase + @('-f', $coreSql))
+        $res = @(Get-Content -LiteralPath $core.LogFile | Where-Object { $_ -like 'RESULT *' })
+        $versions = ($res | Where-Object { $_ -like 'RESULT versions *' } | Select-Object -First 1)
+        $distance = ($res | Where-Object { $_ -like 'RESULT distance *' } | Select-Object -First 1)
+        $preload  = ($res | Where-Object { $_ -like 'RESULT preload *' }  | Select-Object -First 1)
+        if ((-not $versions) -or ($versions -notmatch 'vchord') -or ($versions -notmatch 'vector')) { Stop-Build 'Both extensions were not found after CREATE EXTENSION.' @('Log: ' + $core.LogFile) }
+        if ((-not $distance) -or ($distance -notmatch 'RESULT distance 5\.19')) { Stop-Build 'The vector distance query returned an unexpected result.' @('Expected 5.196..., got: ' + $distance, 'Log: ' + $core.LogFile) }
+        Write-Item 'ok' 'Extensions created' ($versions -replace '^RESULT versions ', '')
+        Write-Item 'ok' 'Vector distance query' ('[1,2,3] <-> [4,5,6] = ' + ($distance -replace '^RESULT distance ', ''))
+        if ($preload -and ($preload -match 'vchord')) { Write-Item 'ok' 'shared_preload_libraries' ($preload -replace '^RESULT preload ', '') }
+
+        $idxSql = Join-Path $WorkDirFull 'smoke-index.sql'
+        Set-Content -LiteralPath $idxSql -Encoding ASCII -Value @(
+            'CREATE TABLE smoke_items (id serial PRIMARY KEY, embedding vector(3));',
+            'INSERT INTO smoke_items (embedding) SELECT ARRAY[random(), random(), random()]::real[]::vector FROM generate_series(1, 2000);',
+            'CREATE INDEX smoke_items_idx ON smoke_items USING vchordrq (embedding vector_l2_ops);',
+            'SET enable_seqscan = off;',
+            "EXPLAIN SELECT id FROM smoke_items ORDER BY embedding <-> '[0.5,0.5,0.5]' LIMIT 5;")
+        $idx = Invoke-Native -Title 'Building and using a vchordrq index' -FilePath $psql -LogName '07-smoke-index' -AllowFailure -ArgumentList ($psqlBase + @('-f', $idxSql))
+        $idxText = ''
+        if (Test-Path -LiteralPath $idx.LogFile) { $idxText = (Get-Content -LiteralPath $idx.LogFile | Out-String) }
+        if (($idx.ExitCode -eq 0) -and ($idxText -match 'Index Scan using smoke_items_idx')) {
+            Write-Item 'ok' 'vchordrq index created and used by the query planner'
+        } else {
+            $why = Get-FirstErrorLine $idx.LogFile
+            if (-not $why) { $why = 'the planner did not use the index' }
+            Write-Item 'warn' 'The vchordrq index test did not pass' $why
+            Write-Item 'info' 'The extensions load and work; check the log' $idx.LogFile
+        }
+    } finally {
+        if ($proc) {
+            $stopped = $false
+            try {
+                $null = & (Join-Path $bin 'pg_ctl.exe') stop -D $data -m fast -w -t 30 2>$null
+                $stopped = $proc.WaitForExit(20000)
+            } catch { }
+            if (-not $stopped) { & taskkill.exe /T /F /PID $proc.Id 2>&1 | Out-Null }
+        }
+        try {
+            Remove-Safe $tree
+            Remove-Safe $data
+        } catch {
+            Write-Item 'warn' 'Could not delete the throw-away folders' ('{0} and {1}' -f $tree, $data)
+        }
+    }
+    Complete-Step
+}
+
+# ----------------------------------------------------------- summary ----
+function Invoke-FinalSummary {
+    Start-Step 'Summary'
+    Write-Item 'ok' ('pgvector {0}' -f $script:Versions['PgvectorVersion']) ('tag {0}, commit {1}' -f $script:Versions['PgvectorTag'], $script:Versions['PgvectorSha'])
+    Write-Item 'ok' ('VectorChord {0}' -f $script:Versions['VchordVersion']) ('tag {0}, commit {1}, {2}' -f $script:Versions['VchordTag'], $script:Versions['VchordSha'], $script:Versions['VchordProfile'])
+    foreach ($z in $script:Versions['Zips']) {
+        Write-Item 'ok' $z.name ('{0:N1} MB, sha256 {1}...' -f ($z.bytes / 1MB), $z.sha256.Substring(0, 12))
+    }
+    Write-Item 'ok' 'Output folder' $OutputDirFull
+    Out-Line ''
+    Out-Line ('      ' + (Paint 'Install on the real server (also saved to:' 'bold'))
+    Out-Line ('      ' + (Paint $script:Versions['InstallFile'] 'dim') + (Paint ')' 'bold'))
+    Out-Line ''
+    foreach ($line in ((Get-InstallText) -split "`r?`n")) { Out-Line ('      ' + (Paint $line 'cyan')) }
+    Complete-Step
+}
+
 # ---------------------------------------------------------------- demo ----
 function Invoke-UiDemo {
     $script:StepTotal = 2
@@ -1280,14 +1567,21 @@ function Show-Summary {
     }
     if (-not $DemoUi) {
         for ($i = $script:StepResults.Count; $i -lt $script:PlannedSteps.Count; $i++) {
-            Out-Line (Paint (' {0} [{1}/{2}] {3}  (later stage)' -f $script:UI.Info, ($i + 1), $script:StepTotal, $script:PlannedSteps[$i]) 'dim')
+            $note = 'later stage'
+            if ($STAGE_DONE -ge 6) { $note = 'not run' }
+            Out-Line (Paint (' {0} [{1}/{2}] {3}  ({4})' -f $script:UI.Info, ($i + 1), $script:StepTotal, $script:PlannedSteps[$i], $note) 'dim')
         }
     }
     Out-Line ''
     if ($DemoUi) {
         Out-Line (' ' + (Paint 'UI demo complete.' 'green') + ' Log: ' + $script:MainLog)
     } else {
-        Out-Line (' ' + (Paint ('Stage {0} of 6 complete.' -f $STAGE_DONE) 'green') + ' Log: ' + $script:MainLog)
+        if ($STAGE_DONE -ge 6) {
+            if ($CheckOnly) { $doneText = 'Check complete. Nothing was built.' } else { $doneText = 'Build complete.' }
+        } else {
+            $doneText = 'Stage {0} of 6 complete.' -f $STAGE_DONE
+        }
+        Out-Line (' ' + (Paint $doneText 'green') + ' Log: ' + $script:MainLog)
     }
     Out-Line ''
 }
@@ -1324,7 +1618,13 @@ try {
         Invoke-Preflight
         Invoke-Dependencies
         Invoke-ResolveVersions
-        if (-not $CheckOnly) { Invoke-BuildPgvector }
+        if (-not $CheckOnly) {
+            Invoke-BuildPgvector
+            Invoke-BuildVectorChord
+            Invoke-Package
+            Invoke-SmokeTest
+            Invoke-FinalSummary
+        }
         Show-Summary
     }
 } catch {
