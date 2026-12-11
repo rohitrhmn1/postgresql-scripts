@@ -1,0 +1,78 @@
+name: Build pgvector and VectorChord (PostgreSQL 19)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release when the build passes
+        type: boolean
+        default: true
+      pg_zip_url:
+        description: PostgreSQL 19 Windows x64 binaries zip
+        default: https://get.enterprisedb.com/postgresql/postgresql-19.0-1-windows-x64-binaries.zip
+
+permissions:
+  contents: write          # create the release and tag
+  id-token: write          # build provenance attestation
+  attestations: write
+  artifact-metadata: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Get PostgreSQL 19 binaries
+        shell: powershell
+        env:
+          PG_ZIP_URL: ${{ inputs.pg_zip_url }}
+        run: |
+          Invoke-WebRequest $env:PG_ZIP_URL -OutFile "$env:RUNNER_TEMP\pg.zip"
+          Expand-Archive "$env:RUNNER_TEMP\pg.zip" -DestinationPath "$env:RUNNER_TEMP\pgx"
+          Move-Item "$env:RUNNER_TEMP\pgx\pgsql" C:\pg19
+
+      - name: Build, package and smoke-test
+        shell: powershell
+        run: .\build-pg-vector-vectorchord-pg19.ps1 -NoColor
+
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            build/pg-vector-pg19.zip
+            build/pg-vectorchord-pg19.zip
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: pg19-windows-x64
+          path: |
+            build/pg-vector-pg19.zip
+            build/pg-vectorchord-pg19.zip
+            build/pg19/build-info.json
+            build/pg19/INSTALL-pg19.txt
+
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: build-logs
+          path: build/logs/
+
+      - name: Publish release
+        if: ${{ inputs.publish }}
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $i = Get-Content build\pg19\build-info.json -Raw | ConvertFrom-Json
+          $tag = 'pg19-pgvector-{0}-vchord-{1}' -f $i.pgvector.version, $i.vectorchord.version
+          $hashes = ($i.files | ForEach-Object { '- {0}: {1}' -f $_.name, $_.sha256 }) -join "`n"
+          $notes = "Windows x64 builds for PostgreSQL 19, built in GitHub Actions run $env:GITHUB_RUN_ID.`n`n" +
+                   "pgvector $($i.pgvector.version) (commit $($i.pgvector.commit))`n" +
+                   "VectorChord $($i.vectorchord.version) (commit $($i.vectorchord.commit))`n`n" +
+                   "SHA-256`n$hashes`n`n" +
+                   "Verify provenance: gh attestation verify <zip> --repo $env:GITHUB_REPOSITORY`n`n" +
+                   "The DLLs are unsigned, so Windows may warn. See INSTALL-pg19.txt."
+          gh release create $tag build\pg-vector-pg19.zip build\pg-vectorchord-pg19.zip build\pg19\build-info.json `
+            --title "PostgreSQL 19: pgvector $($i.pgvector.version), VectorChord $($i.vectorchord.version)" --notes $notes

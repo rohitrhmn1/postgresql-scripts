@@ -6,7 +6,7 @@ PowerShell scripts that build PostgreSQL extensions on Windows x64, so you can c
 |---|---|---|
 | `build-pg-vector-vectorchord-pg19.ps1` | [pgvector](https://github.com/pgvector/pgvector) and [VectorChord](https://github.com/pgsty/vchord) | PostgreSQL 19, Windows x64 |
 
-> **Status: v1.0.0, all stages written.** Stages 1 to 5 and packaging are verified on a Windows 11 VM; the smoke test is being re-tested.
+> **Status: v1.0.1.** All stages are verified on a Windows 11 VM (2 cores, 8 GB RAM): dependencies, both builds, packaging and the smoke test. The GitHub Actions workflow is new and untested.
 
 All commands below are for **PowerShell** on Windows.
 
@@ -153,7 +153,7 @@ build\
     <step>.log                     full output of each external command
 ```
 
-Each zip holds `lib\*.dll` and `share\extension\*` (pgvector also adds `include\server\extension\vector`), so extracting it into the PostgreSQL folder puts every file in place.
+Each zip holds `lib\*.dll` and `share\extension\*` (pgvector also adds `include\server\extension\vector`), so extracting it into the PostgreSQL folder puts every file in place. Each zip also carries the upstream license file at its root (`LICENSE-pgvector` and `LICENSE-vectorchord`; the names differ so the two zips don't overwrite each other).
 
 A rerun reuses the VectorChord clone when it is unchanged at the same tag, so the compiled output is kept and a rerun skips most of the 10-minute build. `-Clean` forces a full rebuild.
 
@@ -232,11 +232,31 @@ Get-ChildItem .\build\logs\build-*.log | Sort-Object LastWriteTime | Select-Obje
 | 2 | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust), load the x64 environment, find the PostgreSQL folder | done, verified |
 | 3 | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support, install the matching `cargo-pgrx` | done, verified |
 | 4 | Build pgvector (staged under `build\pg19`, nothing installed into PostgreSQL) | done, verified |
-| 5 | Build VectorChord (retries with a lighter link profile if the first build fails) | done, verified (10m44s on 2 cores) |
-| 6 | Package two zips (verified), smoke test on a throw-away cluster, summary and install commands | smoke test being re-tested |
+| 5 | Build VectorChord (retries with a lighter link profile if the first build fails) | done, verified (6 to 11 minutes on 2 cores) |
+| 6 | Package two zips, smoke test on a throw-away cluster, summary and install commands | done, verified |
+
+---
+
+## 8. Build with GitHub Actions
+
+The workflow `.github/workflows/build-pg19.yml` runs the same script on a GitHub Windows runner and can publish the zips as a release.
+
+1. Open the **Actions** tab, pick **Build pgvector and VectorChord (PostgreSQL 19)** and click **Run workflow**.
+2. Untick **publish** for a test run. The zips and logs are attached to the run as artifacts.
+3. Run it again with **publish** ticked to create a release named `pg19-pgvector-<version>-vchord-<version>`.
+
+The workflow also records a build provenance attestation for both zips. To check a downloaded zip:
+
+```powershell
+gh attestation verify .\pg-vectorchord-pg19.zip --repo rohitrhmn1/postgresql-scripts
+```
+
+The attestation shows the files came from this workflow run. It does not make the unsigned DLLs trusted by Windows, so SmartScreen or Defender can still warn.
 
 ---
 
 ## License
 
-Add a license file of your choice before sharing this repository widely.
+The scripts and documentation in this repository are free to use, copy, modify and share under the [MIT License](LICENSE).
+
+The MIT license covers only the files in this repository. It does **not** cover pgvector, VectorChord or PostgreSQL, which the scripts download and build. Each of those keeps its own license, so if you redistribute the built DLLs or zips, follow the license of each project (see the `LICENSE` file in each upstream repository at the tag that was built).

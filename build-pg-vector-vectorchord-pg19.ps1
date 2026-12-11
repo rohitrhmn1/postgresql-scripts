@@ -70,7 +70,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 $SCRIPT_TITLE   = 'pgvector + VectorChord builder'
-$SCRIPT_VERSION = '1.0.0'
+$SCRIPT_VERSION = '1.0.1'
 $STAGE_DONE     = 6
 $global:LASTEXITCODE = 0
 $PG_TAG         = 'pg{0}' -f $POSTGRESQL_VERSION
@@ -1217,6 +1217,25 @@ function Copy-ToFolder {
     Copy-Item -LiteralPath $Source -Destination $DestinationDir -Force
 }
 
+function Copy-LicenseFiles {
+    # Copies the upstream license files to the root of the staging folder (the root of the zip),
+    # renamed per project (LICENSE -> LICENSE-pgvector) so two zips extracted into one folder never overwrite each other.
+    param([string]$SourceDir, [string]$StageRoot, [string]$Project)
+    if (-not (Test-Path -LiteralPath $StageRoot)) { [void](New-Item -ItemType Directory -Path $StageRoot -Force) }
+    $copied = New-Object System.Collections.ArrayList
+    foreach ($f in @(Get-ChildItem -LiteralPath $SourceDir -File | Where-Object { $_.Name -match '^(LICENSE|LICENCE|COPYING|NOTICE)' })) {
+        $newName = '{0}-{1}{2}' -f $f.BaseName, $Project, $f.Extension
+        Copy-Item -LiteralPath $f.FullName -Destination (Join-Path $StageRoot $newName) -Force
+        [void]$copied.Add($newName)
+    }
+    if ($copied.Count -eq 0) {
+        Write-Item 'warn' ('No license file found in the {0} source' -f $Project) 'add its license to the zip by hand before sharing it'
+    } else {
+        Write-Item 'ok' 'License files added at the zip root' ($copied -join ', ')
+    }
+    return @($copied)
+}
+
 function Invoke-BuildPgvector {
     Start-Step 'Build pgvector'
     $src = $script:Versions['PgvectorDir']
@@ -1256,6 +1275,7 @@ function Invoke-BuildPgvector {
         $hp = Join-Path $src ('src\' + $h)
         if (Test-Path -LiteralPath $hp) { Copy-ToFolder $hp $incDir; $headerCount++ }
     }
+    [void](Copy-LicenseFiles $src $stageRoot 'pgvector')
     $current = ''
     $ctl = Get-Content -LiteralPath (Join-Path $src 'vector.control') -Raw
     if ($ctl -match "default_version\s*=\s*'([^']+)'") { $current = $Matches[1] }
@@ -1320,6 +1340,7 @@ function Invoke-BuildVectorChord {
     $extFiles = @(Get-ChildItem -LiteralPath $extSrc -File)
     foreach ($f in $extFiles) { Copy-ToFolder $f.FullName $extDir }
     $sqlCount = @($extFiles | Where-Object { $_.Name -like 'vchord--*.sql' }).Count
+    [void](Copy-LicenseFiles $src $stageRoot 'vectorchord')
     if ($sqlCount -eq 0) { Stop-Build 'No vchord--*.sql files were produced.' }
 
     $current = ''
@@ -1357,6 +1378,7 @@ Install on the PostgreSQL __VER__ server (Windows PowerShell, run as Administrat
      $PG = '__ROOT__'     # change this to your folder
      Expand-Archive .\pg-vector-__TAG__.zip -DestinationPath $PG -Force
      Expand-Archive .\pg-vectorchord-__TAG__.zip -DestinationPath $PG -Force
+   (The zips also place LICENSE-pgvector and LICENSE-vectorchord in that folder.)
 
 4. Start the service. In psql, as a superuser:
      ALTER SYSTEM SET shared_preload_libraries = 'vchord';   -- keep any libraries already listed
