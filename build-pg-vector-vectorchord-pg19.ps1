@@ -64,7 +64,7 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 $SCRIPT_TITLE   = 'pgvector + VectorChord builder'
-$SCRIPT_VERSION = '0.1.0 (stage 1 of 6)'
+$SCRIPT_VERSION = '0.1.1 (stage 1 of 6)'
 $PG_TAG         = 'pg{0}' -f $POSTGRESQL_VERSION
 
 # ---------------------------------------------------------------- paths ----
@@ -140,7 +140,7 @@ function Initialize-Ui {
     $script:UI.Color = $vt -and (-not $NoColor) -and (-not $env:NO_COLOR)
 
     if ($script:UI.Unicode) {
-        $script:UI.Ok   = [string][char]0x2714
+        $script:UI.Ok   = [string][char]0x221A      # square-root sign: plain text glyph, takes ANSI color
         $script:UI.Fail = [string][char]0x2718
         $script:UI.Warn = '!'
         $script:UI.Info = [string][char]0x2022
@@ -565,6 +565,7 @@ function Invoke-Preflight {
 
 # ---------------------------------------------------------------- demo ----
 function Invoke-UiDemo {
+    $script:StepTotal = 2
     Start-Step 'UI demo: successful command'
     [void](Invoke-Native -Title 'Running a 6-step fake build' -FilePath 'cmd.exe' -LogName 'demo-ok' -ArgumentList @(
         '/d', '/c', 'for /l %i in (1,1,6) do @(echo compiling module %i of 6 & ping -n 2 127.0.0.1 >nul)'))
@@ -589,11 +590,17 @@ function Show-Summary {
         if ($r.Status -ne 'ok') { $glyph = Paint $script:UI.Fail 'red' }
         Out-Line (' {0} [{1}/{2}] {3}  {4}' -f $glyph, $r.Index, $script:StepTotal, $r.Title, (Paint (Format-Elapsed $r.Elapsed) 'dim'))
     }
-    for ($i = $script:StepResults.Count; $i -lt $script:PlannedSteps.Count; $i++) {
-        Out-Line (Paint (' {0} [{1}/{2}] {3}  (later stage)' -f $script:UI.Info, ($i + 1), $script:StepTotal, $script:PlannedSteps[$i]) 'dim')
+    if (-not $DemoUi) {
+        for ($i = $script:StepResults.Count; $i -lt $script:PlannedSteps.Count; $i++) {
+            Out-Line (Paint (' {0} [{1}/{2}] {3}  (later stage)' -f $script:UI.Info, ($i + 1), $script:StepTotal, $script:PlannedSteps[$i]) 'dim')
+        }
     }
     Out-Line ''
-    Out-Line (' ' + (Paint 'Stage 1 of 6 complete.' 'green') + ' Log: ' + $script:MainLog)
+    if ($DemoUi) {
+        Out-Line (' ' + (Paint 'UI demo complete.' 'green') + ' Log: ' + $script:MainLog)
+    } else {
+        Out-Line (' ' + (Paint 'Stage 1 of 6 complete.' 'green') + ' Log: ' + $script:MainLog)
+    }
     Out-Line ''
 }
 
