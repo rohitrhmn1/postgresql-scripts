@@ -4,14 +4,17 @@
     Builds pgvector and VectorChord for PostgreSQL 19 on Windows x64 and packages the result.
 
 .DESCRIPTION
-    STAGE 1 of 6: configuration, console UI, logging and preflight checks.
-    Later stages add dependency installation, version resolution, the two builds,
-    packaging and a smoke test.
+    STAGE 2 of 6: configuration, console UI, logging, preflight checks and
+    dependency installation (Git, Visual Studio Build Tools, LLVM, Rust via winget),
+    x64 build environment import and PostgreSQL folder detection.
+    Later stages add version resolution, the two builds, packaging and a smoke test.
 
     Run with -DemoUi first to preview the spinner and the failure output.
 
 .PARAMETER SkipTest
     Skip the smoke test (used by a later stage).
+.PARAMETER CheckOnly
+    Only report missing dependencies; do not install anything.
 .PARAMETER Clean
     Remove this script's earlier work and output folders before starting.
 .PARAMETER NoColor
@@ -30,6 +33,7 @@
 [CmdletBinding()]
 param(
     [switch]$SkipTest,
+    [switch]$CheckOnly,
     [switch]$Clean,
     [switch]$NoColor,
     [switch]$Ascii,
@@ -64,7 +68,9 @@ $ErrorActionPreference = 'Stop'
 $ProgressPreference    = 'SilentlyContinue'
 
 $SCRIPT_TITLE   = 'pgvector + VectorChord builder'
-$SCRIPT_VERSION = '0.1.1 (stage 1 of 6)'
+$SCRIPT_VERSION = '0.2.0 (stage 2 of 6)'
+$STAGE_DONE     = 2
+$global:LASTEXITCODE = 0
 $PG_TAG         = 'pg{0}' -f $POSTGRESQL_VERSION
 
 # ---------------------------------------------------------------- paths ----
@@ -285,7 +291,7 @@ function Read-TailLine {
         for ($i = $lines.Count - 1; $i -ge 0; $i--) {
             $clean = $lines[$i] -replace '\x1B\[[0-9;?]*[A-Za-z]', '' -replace '[\x00-\x1F]', ''
             $clean = $clean.Trim()
-            if ($clean.Length -gt 0) { return $clean }
+            if ($clean.Length -gt 2) { return $clean }
         }
     } catch { }
     return ''
@@ -563,6 +569,398 @@ function Invoke-Preflight {
     Complete-Step
 }
 
+# --------------------------------------------------------- dependencies ----
+$script:MissingDeps = New-Object System.Collections.ArrayList
+$script:UacNoted    = $false
+$script:Deps        = @{}
+
+function Get-ToolOutput {
+    # Runs "<tool> <args>" through cmd.exe so stderr is merged safely. Returns $null on a non-zero exit code.
+    param([string]$CommandLine)
+    try {
+        $out = & cmd.exe /d /c ($CommandLine + ' 2>&1')
+        if ($LASTEXITCODE -ne 0) { return $null }
+        return (($out | Out-String).Trim())
+    } catch {
+        return $null
+    }
+}
+
+function Update-SessionPath {
+    # Pick up PATH changes made by installers without restarting PowerShell. Existing entries keep their order.
+    $machine = [Environment]::GetEnvironmentVariable('Path', 'Machine')
+    $user    = [Environment]::GetEnvironmentVariable('Path', 'User')
+    $parts = New-Object System.Collections.ArrayList
+    foreach ($source in @($env:Path, $machine, $user)) {
+        if ($source) { foreach ($p in ($source -split ';')) { [void]$parts.Add($p) } }
+    }
+    $cargoBin = Join-Path $env:USERPROFILE '.cargo\bin'
+    if (Test-Path -LiteralPath $cargoBin) { [void]$parts.Add($cargoBin) }
+    $seen = @{}
+    $result = New-Object System.Collections.ArrayList
+    foreach ($p in $parts) {
+        $t = $p.Trim()
+        if ($t.Length -eq 0) { continue }
+        $key = $t.TrimEnd('\').ToLowerInvariant()
+        if (-not $seen.ContainsKey($key)) { $seen[$key] = $true; [void]$result.Add($t) }
+    }
+    $env:Path = ($result -join ';')
+}
+
+function Add-ToSessionPath {
+    param([string]$Dir)
+    if (-not $Dir) { return }
+    $present = @($env:Path -split ';' | ForEach-Object { $_.Trim().TrimEnd('\').ToLowerInvariant() })
+    if ($present -notcontains $Dir.TrimEnd('\').ToLowerInvariant()) { $env:Path = $Dir + ';' + $env:Path }
+}
+
+function Test-RebootPending {
+    $keys = @(
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\Component Based Servicing\RebootPending',
+        'HKLM:\SOFTWARE\Microsoft\Windows\CurrentVersion\WindowsUpdate\Auto Update\RebootRequired')
+    foreach ($k in $keys) { if (Test-Path -LiteralPath $k) { return $true } }
+    try {
+        $v = Get-ItemProperty -LiteralPath 'HKLM:\SYSTEM\CurrentControlSet\Control\Session Manager' -Name PendingFileRenameOperations -ErrorAction Stop
+        if ($v.PendingFileRenameOperations) { return $true }
+    } catch { }
+    return $false
+}
+
+function Get-WingetPath {
+    $cmd = Get-Command winget.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    return $null
+}
+
+function Confirm-Install {
+    # Returns $true when the caller should install the tool now.
+    param([string]$Name)
+    if ($CheckOnly) {
+        Write-Item 'fail' ('{0} is missing' -f $Name) '-CheckOnly: not installing'
+        [void]$script:MissingDeps.Add($Name)
+        return $false
+    }
+    Write-Item 'warn' ('{0} is missing' -f $Name) 'installing with winget'
+    if ((-not $script:UacNoted) -and (-not (Test-IsAdmin))) {
+        Write-Item 'info' 'A Windows permission prompt (UAC) may appear' 'accept it to continue'
+        $script:UacNoted = $true
+    }
+    return $true
+}
+
+function Install-WithWinget {
+    param(
+        [Parameter(Mandatory)][string]$Title,
+        [Parameter(Mandatory)][string]$PackageId,
+        [Parameter(Mandatory)][string]$LogName,
+        [string[]]$ExtraArgs = @()
+    )
+    $winget = Get-WingetPath
+    if (-not $winget) {
+        Stop-Build 'winget is not available on this computer.' @(
+            'Install "App Installer" from the Microsoft Store (it provides winget), then run the script again.',
+            ('Or install {0} manually and run the script again.' -f $PackageId))
+    }
+    $wingetArgs = @('install', '--id', $PackageId, '-e', '--source', 'winget',
+        '--accept-package-agreements', '--accept-source-agreements', '--disable-interactivity') + $ExtraArgs
+    $result = Invoke-Native -Title $Title -FilePath $winget -ArgumentList $wingetArgs -LogName $LogName -AllowFailure
+    Update-SessionPath
+    return $result
+}
+
+function Stop-InstallFailed {
+    param([string]$Name, [string]$LogFile)
+    $hints = @()
+    if (Test-RebootPending) {
+        $hints += 'Windows reports a pending restart. Restart the computer, then run this script again.'
+    }
+    $hints += 'If a permission prompt (UAC) was declined or missed, run the script again and accept it.'
+    $hints += ('Install log: {0}' -f $LogFile)
+    Stop-Build ('{0} could not be installed or was not detected afterwards.' -f $Name) $hints
+}
+
+# --- Git ---
+function Get-GitInfo {
+    $out = Get-ToolOutput 'git --version'
+    if ($out -and ($out -match 'git version (\S+)')) { return $Matches[1] }
+    return $null
+}
+
+function Invoke-EnsureGit {
+    $ver = Get-GitInfo
+    if ($ver) { Write-Item 'ok' ('Git {0}' -f $ver); return }
+    if (-not (Confirm-Install 'Git')) { return }
+    $r = Install-WithWinget -Title 'Installing Git' -PackageId 'Git.Git' -LogName '02-install-git' -ExtraArgs @('--silent')
+    $ver = Get-GitInfo
+    if (-not $ver) { Stop-InstallFailed 'Git' $r.LogFile }
+    Write-Item 'ok' ('Git {0}' -f $ver) 'installed'
+}
+
+# --- Visual Studio Build Tools (C++) ---
+function Get-VsWherePath {
+    $pf86 = ${env:ProgramFiles(x86)}
+    if (-not $pf86) { return $null }
+    $p = Join-Path $pf86 'Microsoft Visual Studio\Installer\vswhere.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+    return $null
+}
+
+function Get-BuildToolsInfo {
+    $vswhere = Get-VsWherePath
+    if (-not $vswhere) { return $null }
+    $component = 'Microsoft.VisualStudio.Component.VC.Tools.x86.x64'
+    $path = & $vswhere -latest -products '*' -requires $component -property installationPath 2>$null
+    if (($LASTEXITCODE -ne 0) -or (-not $path)) { return $null }
+    $path = ([string]($path | Select-Object -First 1)).Trim()
+    if (-not $path) { return $null }
+    $version = & $vswhere -latest -products '*' -requires $component -property installationVersion 2>$null
+    $name    = & $vswhere -latest -products '*' -requires $component -property displayName 2>$null
+    return [pscustomobject]@{
+        Path    = $path
+        Version = ([string]($version | Select-Object -First 1)).Trim()
+        Name    = ([string]($name | Select-Object -First 1)).Trim()
+    }
+}
+
+function Invoke-EnsureBuildTools {
+    $bt = Get-BuildToolsInfo
+    if ($bt) { Write-Item 'ok' ('{0} {1}' -f $bt.Name, $bt.Version) 'C++ tools present'; return }
+    if (-not (Confirm-Install 'Visual Studio Build Tools (C++ workload)')) { return }
+    Write-Item 'info' 'This download is several GB and can take 10 to 20 minutes' ''
+    $override = '--quiet --wait --norestart --add Microsoft.VisualStudio.Workload.VCTools --includeRecommended'
+    $r = Install-WithWinget -Title 'Installing Visual Studio Build Tools (C++)' -PackageId 'Microsoft.VisualStudio.2022.BuildTools' `
+        -LogName '02-install-buildtools' -ExtraArgs @('--override', $override)
+    $bt = Get-BuildToolsInfo
+    if (-not $bt) { Stop-InstallFailed 'Visual Studio Build Tools' $r.LogFile }
+    Write-Item 'ok' ('{0} {1}' -f $bt.Name, $bt.Version) 'installed'
+}
+
+# --- LLVM / libclang ---
+function Get-LlvmInfo {
+    $candidates = New-Object System.Collections.ArrayList
+    $defaultClang = Join-Path $env:ProgramFiles 'LLVM\bin\clang.exe'
+    if (Test-Path -LiteralPath $defaultClang) { [void]$candidates.Add($defaultClang) }
+    $cmd = Get-Command clang.exe -ErrorAction SilentlyContinue
+    if ($cmd) { [void]$candidates.Add($cmd.Source) }
+    foreach ($clang in $candidates) {
+        $bin = Split-Path -Parent $clang
+        if (-not (Test-Path -LiteralPath (Join-Path $bin 'libclang.dll'))) { continue }
+        $first = & $clang --version 2>$null | Select-Object -First 1
+        $ver = ''
+        if ($first -and ("$first" -match 'clang version (\S+)')) { $ver = $Matches[1] }
+        return [pscustomobject]@{ Path = $clang; Bin = $bin; Version = $ver }
+    }
+    return $null
+}
+
+function Invoke-EnsureLlvm {
+    $info = Get-LlvmInfo
+    if (-not $info) {
+        if (-not (Confirm-Install 'LLVM (clang and libclang)')) { return }
+        $r = Install-WithWinget -Title 'Installing LLVM' -PackageId 'LLVM.LLVM' -LogName '02-install-llvm' -ExtraArgs @('--silent')
+        $info = Get-LlvmInfo
+        if (-not $info) { Stop-InstallFailed 'LLVM' $r.LogFile }
+        Write-Item 'ok' ('LLVM {0}' -f $info.Version) 'installed'
+    } else {
+        Write-Item 'ok' ('LLVM {0}' -f $info.Version) $info.Bin
+    }
+    Add-ToSessionPath $info.Bin
+    $env:LIBCLANG_PATH = $info.Bin
+    $script:Deps['Llvm'] = $info
+}
+
+# --- Rust ---
+function Get-RustupPath {
+    $cmd = Get-Command rustup.exe -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    $p = Join-Path $env:USERPROFILE '.cargo\bin\rustup.exe'
+    if (Test-Path -LiteralPath $p) { return $p }
+    return $null
+}
+
+function Get-RustInfo {
+    $cmd = Get-Command rustc.exe -ErrorAction SilentlyContinue
+    if (-not $cmd) { return $null }
+    $out = Get-ToolOutput 'rustc -vV'
+    if (-not $out) { return $null }        # rustup proxy present but no toolchain installed yet
+    $ver = ''; $hostTriple = ''
+    if ($out -match 'release:\s*(\S+)') { $ver = $Matches[1] }
+    if ($out -match 'host:\s*(\S+)')    { $hostTriple = $Matches[1] }
+    if (-not $ver) { return $null }
+    return [pscustomobject]@{ Version = $ver; Host = $hostTriple }
+}
+
+function Invoke-EnsureRust {
+    $info = Get-RustInfo
+    if (-not $info) {
+        if (-not (Confirm-Install 'Rust (stable toolchain)')) { return }
+        $rustup = Get-RustupPath
+        if (-not $rustup) {
+            $r = Install-WithWinget -Title 'Installing rustup' -PackageId 'Rustlang.Rustup' -LogName '02-install-rustup' -ExtraArgs @('--silent')
+            $rustup = Get-RustupPath
+            if (-not $rustup) { Stop-InstallFailed 'rustup' $r.LogFile }
+        }
+        [void](Invoke-Native -Title 'Setting rustup profile' -FilePath $rustup -ArgumentList @('set', 'profile', 'minimal') -LogName '02-rustup-profile')
+        [void](Invoke-Native -Title 'Installing the stable Rust toolchain' -FilePath $rustup -ArgumentList @('default', 'stable') -LogName '02-rustup-default')
+        Update-SessionPath
+        $info = Get-RustInfo
+        if (-not $info) {
+            Stop-Build 'Rust was installed but rustc is still not usable.' @(
+                'Open a new PowerShell window and run the script again.',
+                ('Logs: {0}' -f $script:LogDir))
+        }
+        Write-Item 'ok' ('Rust {0}' -f $info.Version) ('installed, {0}' -f $info.Host)
+    } else {
+        Write-Item 'ok' ('Rust {0}' -f $info.Version) $info.Host
+    }
+    if ($info.Host -ne 'x86_64-pc-windows-msvc') {
+        Stop-Build ('Rust is using the "{0}" toolchain; the MSVC x86_64 toolchain is required.' -f $info.Host) @(
+            'Run: rustup default stable-x86_64-pc-windows-msvc')
+    }
+    $script:Deps['Rust'] = $info
+}
+
+# --- x64 MSVC environment ---
+function Import-MsvcEnvironment {
+    $bt = Get-BuildToolsInfo
+    if (-not $bt) { Stop-Build 'Visual Studio Build Tools (C++) were not found.' }
+    $vcvars = Join-Path $bt.Path 'VC\Auxiliary\Build\vcvars64.bat'
+    if (-not (Test-Path -LiteralPath $vcvars)) {
+        Stop-Build ('vcvars64.bat not found at {0}' -f $vcvars) @(
+            'The C++ workload may be incomplete. Re-run the script, or add "Desktop development with C++" in the Visual Studio Installer.')
+    }
+    $tmp = Join-Path ([IO.Path]::GetTempPath()) ('pgbuild-vcvars-{0}.cmd' -f ([guid]::NewGuid().ToString('N')))
+    try {
+        Set-Content -LiteralPath $tmp -Encoding ASCII -Value @(
+            '@echo off',
+            ('call "{0}" >nul 2>&1' -f $vcvars),
+            'if errorlevel 1 exit /b 1',
+            'set')
+        $lines = & cmd.exe /d /c $tmp
+        if ($LASTEXITCODE -ne 0) { Stop-Build 'vcvars64.bat reported an error while setting up the x64 environment.' }
+    } finally {
+        Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+    }
+    $count = 0
+    foreach ($line in $lines) {
+        if ($line -match '^([^=\s][^=]*)=(.*)$') {
+            [Environment]::SetEnvironmentVariable($Matches[1], $Matches[2], 'Process')
+            $count++
+        }
+    }
+    Write-Log ('Imported {0} environment variables from vcvars64.bat' -f $count)
+
+    $clOut = Get-ToolOutput 'cl.exe'
+    if ((-not $clOut) -or ($clOut -notmatch 'for x64')) {
+        Stop-Build 'The MSVC compiler (cl.exe) is not an x64 compiler after loading the environment.' @(
+            'Run the script from a normal PowerShell window (not a 32-bit one).')
+    }
+    $clVer = ''
+    if ($clOut -match 'Version\s+(\S+)\s+for x64') { $clVer = $Matches[1] }
+    Write-Item 'ok' ('MSVC x64 compiler {0}' -f $clVer) 'environment loaded from vcvars64.bat'
+
+    $nmake = Get-Command nmake.exe -ErrorAction SilentlyContinue
+    if (-not $nmake) { Stop-Build 'nmake.exe was not found after loading the MSVC environment.' }
+    $link = Get-Command link.exe -ErrorAction SilentlyContinue
+    if ($link -and ($link.Source -notlike '*Microsoft Visual Studio*')) {
+        Write-Item 'warn' 'link.exe resolves to a non-MSVC program' $link.Source
+    }
+    $sdkOk = $false
+    foreach ($libDir in ($env:LIB -split ';')) {
+        if ($libDir -and (Test-Path -LiteralPath (Join-Path $libDir 'kernel32.lib'))) { $sdkOk = $true; break }
+    }
+    if (-not $sdkOk) {
+        Stop-Build 'The Windows SDK libraries (kernel32.lib) were not found.' @(
+            'Add a "Windows 11 SDK" component in the Visual Studio Installer, then run the script again.')
+    }
+    Write-Item 'ok' 'nmake and Windows SDK libraries found'
+}
+
+# --- PostgreSQL folder ---
+function Test-PgRoot {
+    param([string]$Root)
+    $r = [pscustomobject]@{ Root = $Root; Valid = $false; Major = 0; Version = ''; Reason = '' }
+    if ((-not $Root) -or (-not (Test-Path -LiteralPath $Root))) { $r.Reason = 'folder not found'; return $r }
+    $missing = @()
+    foreach ($rel in @('bin\pg_config.exe', 'include\server\postgres.h', 'lib\postgres.lib')) {
+        if (-not (Test-Path -LiteralPath (Join-Path $Root $rel))) { $missing += $rel }
+    }
+    if ($missing.Count -gt 0) { $r.Reason = 'missing ' + ($missing -join ', '); return $r }
+    $text = & (Join-Path $Root 'bin\pg_config.exe') --version 2>$null
+    if (($LASTEXITCODE -ne 0) -or (-not $text)) { $r.Reason = 'pg_config.exe did not run'; return $r }
+    $text = ("$text").Trim()
+    if ($text -match 'PostgreSQL\s+(\d+)') {
+        $r.Major = [int]$Matches[1]
+        $r.Version = $text
+        $r.Valid = $true
+    } else {
+        $r.Reason = ('unexpected pg_config output: {0}' -f $text)
+    }
+    return $r
+}
+
+function Resolve-PostgresRoot {
+    $candidates = New-Object System.Collections.ArrayList
+    $explicit = ($POSTGRESQL_ROOT -ne 'auto')
+    if ($explicit) {
+        [void]$candidates.Add($POSTGRESQL_ROOT)
+    } else {
+        if ($env:PGROOT) { [void]$candidates.Add($env:PGROOT) }
+        $pgc = Get-Command pg_config.exe -ErrorAction SilentlyContinue
+        if ($pgc) { [void]$candidates.Add((Split-Path -Parent (Split-Path -Parent $pgc.Source))) }
+        [void]$candidates.Add(('C:\pg{0}' -f $POSTGRESQL_VERSION))
+        [void]$candidates.Add((Join-Path $env:ProgramFiles ('PostgreSQL\{0}' -f $POSTGRESQL_VERSION)))
+        [void]$candidates.Add('C:\pgsql')
+    }
+    $tried = New-Object System.Collections.ArrayList
+    $found = $null
+    $seen = @{}
+    foreach ($c in $candidates) {
+        $key = ([string]$c).TrimEnd('\').ToLowerInvariant()
+        if ($seen.ContainsKey($key)) { continue }
+        $seen[$key] = $true
+        $t = Test-PgRoot $c
+        if ($t.Valid -and ($t.Major -eq $POSTGRESQL_VERSION)) { $found = $t; break }
+        if ($t.Valid) { $t.Reason = ('it is PostgreSQL {0}, not {1}' -f $t.Major, $POSTGRESQL_VERSION) }
+        [void]$tried.Add(('{0}  ({1})' -f $c, $t.Reason))
+        Write-Log ('PostgreSQL root rejected: {0} ({1})' -f $c, $t.Reason)
+    }
+    if (-not $found) {
+        $hints = @('Folders checked:')
+        foreach ($t in $tried) { $hints += ('  ' + $t) }
+        $hints += ('Download the PostgreSQL {0} Windows x64 binaries zip (the "advanced users" download on https://www.postgresql.org/download/windows/),' -f $POSTGRESQL_VERSION)
+        $hints += ('extract it, copy the "pgsql" folder to C:\pg{0}, then run the script again.' -f $POSTGRESQL_VERSION)
+        $hints += 'Or set $POSTGRESQL_ROOT at the top of the script to the folder that contains bin, include and lib.'
+        Stop-Build ('A PostgreSQL {0} folder with headers and postgres.lib was not found.' -f $POSTGRESQL_VERSION) $hints
+    }
+    $root = $found.Root
+    $pgConfig = Join-Path $root 'bin\pg_config.exe'
+    $env:PGROOT    = $root
+    $env:PG_CONFIG = $pgConfig
+    Add-ToSessionPath (Join-Path $root 'bin')
+    $script:Deps['PgRoot']   = $root
+    $script:Deps['PgConfig'] = $pgConfig
+    Write-Item 'ok' ('{0}' -f $found.Version) $root
+    Write-Item 'ok' 'Headers (include\server) and lib\postgres.lib found'
+}
+
+function Invoke-Dependencies {
+    Start-Step 'Dependencies'
+    Update-SessionPath
+    if ($CheckOnly) { Write-Item 'info' 'Check-only mode' 'nothing will be installed' }
+    Invoke-EnsureGit
+    Invoke-EnsureBuildTools
+    Invoke-EnsureLlvm
+    Invoke-EnsureRust
+    if ($script:MissingDeps.Count -gt 0) {
+        Stop-Build ('Missing: {0}' -f ($script:MissingDeps -join ', ')) @(
+            'Run the script again without -CheckOnly to install them.')
+    }
+    Import-MsvcEnvironment
+    Resolve-PostgresRoot
+    Complete-Step
+}
+
 # ---------------------------------------------------------------- demo ----
 function Invoke-UiDemo {
     $script:StepTotal = 2
@@ -599,7 +997,7 @@ function Show-Summary {
     if ($DemoUi) {
         Out-Line (' ' + (Paint 'UI demo complete.' 'green') + ' Log: ' + $script:MainLog)
     } else {
-        Out-Line (' ' + (Paint 'Stage 1 of 6 complete.' 'green') + ' Log: ' + $script:MainLog)
+        Out-Line (' ' + (Paint ('Stage {0} of 6 complete.' -f $STAGE_DONE) 'green') + ' Log: ' + $script:MainLog)
     }
     Out-Line ''
 }
@@ -634,6 +1032,7 @@ try {
     } else {
         Initialize-Logging
         Invoke-Preflight
+        Invoke-Dependencies
         Show-Summary
     }
 } catch {
