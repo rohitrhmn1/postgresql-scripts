@@ -6,7 +6,7 @@ PowerShell scripts that build PostgreSQL extensions on Windows x64, so you can c
 |---|---|---|
 | `build-pg-vector-vectorchord-pg19.ps1` | [pgvector](https://github.com/pgvector/pgvector) and [VectorChord](https://github.com/pgsty/vchord) | PostgreSQL 19, Windows x64 |
 
-> **Status: stage 4 of 6.** The script runs the progress display, the preflight checks, installs missing dependencies, loads the x64 build environment, locates your PostgreSQL folder, resolves the latest pgvector and VectorChord tags, clones both, prepares `cargo-pgrx` and builds pgvector. It does **not** build VectorChord yet. Planned stages: VectorChord build, packaging and smoke test.
+> **Status: v1.0.0, all stages written.** Stages 1 to 4 are verified on a Windows 11 VM; the VectorChord build, packaging and smoke test are being tested.
 
 All commands below are for **PowerShell** on Windows.
 
@@ -87,7 +87,7 @@ Unblock-File .\build-pg-vector-vectorchord-pg19.ps1
 | `-Clean` | Remove this script's earlier work and output folders first |
 | `-Ascii` | Use plain ASCII symbols if the default ones render as broken characters |
 | `-NoColor` | Turn off colors |
-| `-SkipTest` | Skip the smoke test (takes effect once that stage exists) |
+| `-SkipTest` | Skip the smoke test (the throw-away PostgreSQL cluster) |
 
 Examples:
 
@@ -141,12 +141,52 @@ Everything goes under the output folder (`.\build` by default):
 
 ```
 build\
+  pg-vector-pg19.zip               pgvector, ready to extract into the PostgreSQL folder
+  pg-vectorchord-pg19.zip          VectorChord, same layout
+  pg19\
+    pg-vector-pg19\                the files inside the first zip
+    pg-vectorchord-pg19\           the files inside the second zip
+    build-info.json                versions, commits, build profile, SHA-256 of the zips
+    INSTALL-pg19.txt               copy-paste install steps for the real server
   logs\
     build-pg19-<timestamp>.log     main log
     <step>.log                     full output of each external command
 ```
 
-When the later stages exist, the same folder will also hold the packaged DLLs and zip files.
+Each zip holds `lib\*.dll` and `share\extension\*` (pgvector also adds `include\server\extension\vector`), so extracting it into the PostgreSQL folder puts every file in place.
+
+The script never installs into your PostgreSQL. The smoke test runs on a throw-away copy of the PostgreSQL folder and a temporary cluster on port 54329, both deleted afterwards.
+
+### Installing on the real server
+
+The same steps are printed at the end of the run and saved in `build\pg19\INSTALL-pg19.txt`.
+
+```powershell
+# 1. Stop the PostgreSQL service first: the DLLs are locked while it runs
+Stop-Service <your-postgresql-service-name>
+
+# 2. Extract both zips into the PostgreSQL folder (the one holding bin, lib and share)
+$PG = 'C:\Program Files\PostgreSQL\19\pgsql'      # change to your folder
+Expand-Archive .\pg-vector-pg19.zip -DestinationPath $PG -Force
+Expand-Archive .\pg-vectorchord-pg19.zip -DestinationPath $PG -Force
+```
+
+Start the service, then in psql as a superuser:
+
+```sql
+ALTER SYSTEM SET shared_preload_libraries = 'vchord';   -- keep any libraries already listed
+-- restart the service once if you changed that setting
+
+-- in each database that should use them
+CREATE EXTENSION IF NOT EXISTS vector;
+CREATE EXTENSION IF NOT EXISTS vchord CASCADE;
+
+-- upgrading an existing install instead
+ALTER EXTENSION vector UPDATE;
+ALTER EXTENSION vchord UPDATE;
+```
+
+Check the VectorChord release notes before an upgrade: some releases call for rebuilding `vchordrq` indexes.
 
 ### Where to look when something fails
 
@@ -174,6 +214,7 @@ Get-ChildItem .\build\logs\build-*.log | Sort-Object LastWriteTime | Select-Obje
 | `winget is not available` | Install "App Installer" from the Microsoft Store, or install the missing tool by hand |
 | An installer was declined or never appeared | Run the script again and accept the UAC prompt. Check `build\logs\02-install-*.log` |
 | `Windows reports a pending restart` | Restart the computer, then run the script again |
+| VectorChord build fails with an out-of-memory error | Give the VM more RAM (8 GB is comfortable). The script already retries once with thin LTO |
 | `A PostgreSQL 19 folder with headers and postgres.lib was not found` | Extract the PostgreSQL 19 Windows x64 binaries zip, copy the `pgsql` folder to `C:\pg19`, or set `$POSTGRESQL_ROOT` |
 | `The MSVC compiler (cl.exe) is not an x64 compiler` | Run from a normal 64-bit PowerShell window |
 | `The Windows SDK libraries (kernel32.lib) were not found` | Add a "Windows 11 SDK" component in the Visual Studio Installer |
@@ -187,9 +228,9 @@ Get-ChildItem .\build\logs\build-*.log | Sort-Object LastWriteTime | Select-Obje
 | 1 | Configuration, progress display, logging, preflight | done |
 | 2 | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust), load the x64 environment, find the PostgreSQL folder | done, verified |
 | 3 | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support, install the matching `cargo-pgrx` | done, verified |
-| 4 | Build pgvector (staged under `build\pg19`, nothing installed into PostgreSQL) | written, being tested |
-| 5 | Build VectorChord | planned |
-| 6 | Package zips, smoke test, summary and install commands | planned |
+| 4 | Build pgvector (staged under `build\pg19`, nothing installed into PostgreSQL) | done, verified |
+| 5 | Build VectorChord (retries with a lighter link profile if the first build fails) | written, being tested |
+| 6 | Package two zips, smoke test on a throw-away cluster, summary and install commands | written, being tested |
 
 ---
 
