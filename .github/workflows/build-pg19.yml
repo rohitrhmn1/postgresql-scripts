@@ -12,8 +12,8 @@ on:
         default: https://get.enterprisedb.com/postgresql/postgresql-19.0-1-windows-x64-binaries.zip
 
 permissions:
-  contents: write          # create the release and tag
-  id-token: write          # build provenance attestation
+  contents: write # create the release and tag
+  id-token: write # build provenance attestation
   attestations: write
   artifact-metadata: write
 
@@ -22,16 +22,28 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 90
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Get PostgreSQL 19 binaries
+        timeout-minutes: 15
         shell: powershell
         env:
           PG_ZIP_URL: ${{ inputs.pg_zip_url }}
         run: |
-          Invoke-WebRequest $env:PG_ZIP_URL -OutFile "$env:RUNNER_TEMP\pg.zip"
-          Expand-Archive "$env:RUNNER_TEMP\pg.zip" -DestinationPath "$env:RUNNER_TEMP\pgx"
-          Move-Item "$env:RUNNER_TEMP\pgx\pgsql" C:\pg19
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'pg.zip'
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          # curl.exe is far faster than Invoke-WebRequest in Windows PowerShell 5.1 (no progress-bar overhead)
+          curl.exe --fail --location --retry 3 --silent --show-error --output $zip $env:PG_ZIP_URL
+          if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit code $LASTEXITCODE)" }
+          '{0:N0} MB downloaded in {1:N0} s' -f ((Get-Item $zip).Length / 1MB), $watch.Elapsed.TotalSeconds
+          # extract only what the build needs (skips pgAdmin and docs); use Windows' own bsdtar, not Git's GNU tar
+          New-Item -ItemType Directory -Path C:\pgx -Force | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C C:\pgx pgsql/bin pgsql/include pgsql/lib pgsql/share
+          if ($LASTEXITCODE -ne 0) { throw "Extraction failed (tar exit code $LASTEXITCODE)" }
+          Move-Item C:\pgx\pgsql C:\pg19
+          & C:\pg19\bin\pg_config.exe --version
+          'Ready in {0:N0} s' -f $watch.Elapsed.TotalSeconds
 
       - name: Build, package and smoke-test
         shell: powershell
@@ -44,7 +56,7 @@ jobs:
             build/pg-vector-pg19.zip
             build/pg-vectorchord-pg19.zip
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: pg19-windows-x64
           path: |
@@ -53,7 +65,7 @@ jobs:
             build/pg19/build-info.json
             build/pg19/INSTALL-pg19.txt
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         if: always()
         with:
           name: build-logs

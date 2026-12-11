@@ -424,7 +424,14 @@ function Invoke-Native {
                 $tail = Get-LatestLogLine $outTmp $errTmp
                 Write-SpinnerLine -Title $Title -Elapsed (Format-Elapsed $watch.Elapsed) -Tail $tail -Frame $frame
             } elseif (([DateTime]::UtcNow - $lastBeat).TotalSeconds -ge 30) {
-                Out-Line ('      ... {0}  {1}' -f $Title, (Format-Elapsed $watch.Elapsed))
+                # no terminal (CI): print a heartbeat that includes the newest line of the command's output
+                $beatTail = Get-LatestLogLine $outTmp $errTmp
+                $beatText = ''
+                if ($beatTail) {
+                    if ($beatTail.Length -gt 90) { $beatTail = $beatTail.Substring(0, 90) }
+                    $beatText = '  | ' + $beatTail
+                }
+                Out-Line ('      ... {0}  {1}{2}' -f $Title, (Format-Elapsed $watch.Elapsed), $beatText)
                 $lastBeat = [DateTime]::UtcNow
             }
             $frame++

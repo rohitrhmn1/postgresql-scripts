@@ -2,11 +2,11 @@
 
 PowerShell scripts that build PostgreSQL extensions on Windows x64, so you can copy the finished DLLs to a server instead of building on it.
 
-| Script | Builds | For |
-|---|---|---|
+| Script                                 | Builds                                                                                              | For                        |
+| -------------------------------------- | --------------------------------------------------------------------------------------------------- | -------------------------- |
 | `build-pg-vector-vectorchord-pg19.ps1` | [pgvector](https://github.com/pgvector/pgvector) and [VectorChord](https://github.com/pgsty/vchord) | PostgreSQL 19, Windows x64 |
 
-> **Status: v1.0.1.** All stages are verified on a Windows 11 VM (2 cores, 8 GB RAM): dependencies, both builds, packaging and the smoke test. The GitHub Actions workflow is new and untested.
+> **Status: v1.0.1.** All stages are verified on a Windows 11 VM (2 cores, 8 GB RAM): dependencies, both builds, packaging and the smoke test. The GitHub Actions workflow has run once on `windows-latest` (build, smoke test, provenance and release all succeeded).
 
 All commands below are for **PowerShell** on Windows.
 
@@ -24,12 +24,12 @@ All commands below are for **PowerShell** on Windows.
 
 ### What stage 2 installs (only when missing)
 
-| Tool | winget package |
-|---|---|
-| Git | `Git.Git` |
+| Tool                                                 | winget package                           |
+| ---------------------------------------------------- | ---------------------------------------- |
+| Git                                                  | `Git.Git`                                |
 | Visual Studio Build Tools 2022 with the C++ workload | `Microsoft.VisualStudio.2022.BuildTools` |
-| LLVM (clang and libclang) | `LLVM.LLVM` |
-| Rust (rustup, then the stable MSVC toolchain) | `Rustlang.Rustup` |
+| LLVM (clang and libclang)                            | `LLVM.LLVM`                              |
+| Rust (rustup, then the stable MSVC toolchain)        | `Rustlang.Rustup`                        |
 
 Windows may show a permission prompt (UAC) for each installer. Accept it. Visual Studio Build Tools is a multi-GB download and can take 10 to 20 minutes. If Windows reports a pending restart afterwards, restart and run the script again.
 
@@ -80,14 +80,14 @@ Unblock-File .\build-pg-vector-vectorchord-pg19.ps1
 
 ### Switches
 
-| Switch | Effect |
-|---|---|
-| `-DemoUi` | Show a short demo of the spinner and the failure output, then exit |
-| `-CheckOnly` | Report missing dependencies, but do not install anything |
-| `-Clean` | Remove this script's earlier work and output folders first |
-| `-Ascii` | Use plain ASCII symbols if the default ones render as broken characters |
-| `-NoColor` | Turn off colors |
-| `-SkipTest` | Skip the smoke test (the throw-away PostgreSQL cluster) |
+| Switch       | Effect                                                                  |
+| ------------ | ----------------------------------------------------------------------- |
+| `-DemoUi`    | Show a short demo of the spinner and the failure output, then exit      |
+| `-CheckOnly` | Report missing dependencies, but do not install anything                |
+| `-Clean`     | Remove this script's earlier work and output folders first              |
+| `-Ascii`     | Use plain ASCII symbols if the default ones render as broken characters |
+| `-NoColor`   | Turn off colors                                                         |
+| `-SkipTest`  | Skip the smoke test (the throw-away PostgreSQL cluster)                 |
 
 Examples:
 
@@ -108,20 +108,20 @@ powershell -NoProfile -ExecutionPolicy Bypass -File .\build-pg-vector-vectorchor
 
 Edit the block at the top of the script:
 
-| Variable | Default | Meaning |
-|---|---|---|
-| `$POSTGRESQL_VERSION` | `19` | PostgreSQL major version (15 or newer) |
-| `$PG_VECTOR_REPOSITORY` | `https://github.com/pgvector/pgvector.git` | pgvector source |
-| `$PG_VECTOR_VERSION` | `latest` | `latest` or a tag such as `v0.8.7` |
-| `$VECTORCHORD_REPOSITORY` | `https://github.com/pgsty/vchord.git` | VectorChord source |
-| `$VECTORCHORD_LATEST_URL` | `https://github.com/pgsty/vchord/releases/latest` | Used to find the latest release |
-| `$VECTORCHORD_VERSION` | `latest` | `latest` or a tag such as `1.4.0` |
-| `$POSTGRESQL_ROOT` | `auto` | Folder with `include\server`, `lib\postgres.lib` and `bin\pg_config.exe`, for example `C:\pg19` |
-| `$OUTPUT_DIR` | `.\build` | Logs and packages. Relative paths are relative to the script |
-| `$WORK_DIR` | `C:\bld` | Clones and build output. Keep it short to avoid path-length errors |
-| `$SMOKE_TEST_PORT` | `54329` | Spare port for the throwaway test server |
-| `$MIN_FREE_DISK_GB` | `20` | Stop if the work drive has less free space |
-| `$MIN_RAM_GB` | `8` | Warn below this amount of RAM |
+| Variable                  | Default                                           | Meaning                                                                                         |
+| ------------------------- | ------------------------------------------------- | ----------------------------------------------------------------------------------------------- |
+| `$POSTGRESQL_VERSION`     | `19`                                              | PostgreSQL major version (15 or newer)                                                          |
+| `$PG_VECTOR_REPOSITORY`   | `https://github.com/pgvector/pgvector.git`        | pgvector source                                                                                 |
+| `$PG_VECTOR_VERSION`      | `latest`                                          | `latest` or a tag such as `v0.8.7`                                                              |
+| `$VECTORCHORD_REPOSITORY` | `https://github.com/pgsty/vchord.git`             | VectorChord source                                                                              |
+| `$VECTORCHORD_LATEST_URL` | `https://github.com/pgsty/vchord/releases/latest` | Used to find the latest release                                                                 |
+| `$VECTORCHORD_VERSION`    | `latest`                                          | `latest` or a tag such as `1.4.0`                                                               |
+| `$POSTGRESQL_ROOT`        | `auto`                                            | Folder with `include\server`, `lib\postgres.lib` and `bin\pg_config.exe`, for example `C:\pg19` |
+| `$OUTPUT_DIR`             | `.\build`                                         | Logs and packages. Relative paths are relative to the script                                    |
+| `$WORK_DIR`               | `C:\bld`                                          | Clones and build output. Keep it short to avoid path-length errors                              |
+| `$SMOKE_TEST_PORT`        | `54329`                                           | Spare port for the throwaway test server                                                        |
+| `$MIN_FREE_DISK_GB`       | `20`                                              | Stop if the work drive has less free space                                                      |
+| `$MIN_RAM_GB`             | `8`                                               | Warn below this amount of RAM                                                                   |
 
 ### Other PostgreSQL versions
 
@@ -161,7 +161,7 @@ The script never installs into your PostgreSQL. The smoke test runs on a throw-a
 
 ### Installing on the real server
 
-The same steps are printed at the end of the run and saved in `build\pg19\INSTALL-pg19.txt`.
+The same steps are printed at the end of the run and saved in `build\pg19\INSTALL-pg19.txt`. The full guide, with download and verification steps, is in [`installation-instructions/pg19.md`](installation-instructions/pg19.md). Each PostgreSQL version gets its own file in that folder.
 
 ```powershell
 # 1. Stop the PostgreSQL service first: the DLLs are locked while it runs
@@ -204,36 +204,36 @@ Get-ChildItem .\build\logs\build-*.log | Sort-Object LastWriteTime | Select-Obje
 
 ## 6. Troubleshooting
 
-| Symptom | Fix |
-|---|---|
-| `running scripts is disabled on this system` | Use the `-ExecutionPolicy Bypass` form of the command shown above |
-| `The file is blocked` / security warning | `Unblock-File .\build-pg-vector-vectorchord-pg19.ps1` |
-| `This PowerShell is a 32-bit process` | Open "Windows PowerShell" or "PowerShell 7", not the "(x86)" entry |
-| Broken or square characters instead of symbols | Run with `-Ascii`, or use Windows Terminal |
-| No spinner, only occasional progress lines | Output is redirected, or the script is not running in a normal console window. Run it directly in a PowerShell window |
-| `Only N GB free on the work drive` | Free space or set `$WORK_DIR` to a folder on a bigger drive |
-| Path-length warning | Set `$WORK_DIR` to a short path such as `C:\bld` |
-| `winget is not available` | Install "App Installer" from the Microsoft Store, or install the missing tool by hand |
-| An installer was declined or never appeared | Run the script again and accept the UAC prompt. Check `build\logs\02-install-*.log` |
-| `Windows reports a pending restart` | Restart the computer, then run the script again |
-| `The throw-away server did not start` | PostgreSQL will not run with administrator rights. The script starts it through `pg_ctl`, which handles this; check `build\logs\07-smoke-server.log` |
-| VectorChord build fails with an out-of-memory error | Give the VM more RAM (8 GB is comfortable). The script already retries once with thin LTO |
-| `A PostgreSQL 19 folder with headers and postgres.lib was not found` | Extract the PostgreSQL 19 Windows x64 binaries zip, copy the `pgsql` folder to `C:\pg19`, or set `$POSTGRESQL_ROOT` |
-| `The MSVC compiler (cl.exe) is not an x64 compiler` | Run from a normal 64-bit PowerShell window |
-| `The Windows SDK libraries (kernel32.lib) were not found` | Add a "Windows 11 SDK" component in the Visual Studio Installer |
+| Symptom                                                              | Fix                                                                                                                                                  |
+| -------------------------------------------------------------------- | ---------------------------------------------------------------------------------------------------------------------------------------------------- |
+| `running scripts is disabled on this system`                         | Use the `-ExecutionPolicy Bypass` form of the command shown above                                                                                    |
+| `The file is blocked` / security warning                             | `Unblock-File .\build-pg-vector-vectorchord-pg19.ps1`                                                                                                |
+| `This PowerShell is a 32-bit process`                                | Open "Windows PowerShell" or "PowerShell 7", not the "(x86)" entry                                                                                   |
+| Broken or square characters instead of symbols                       | Run with `-Ascii`, or use Windows Terminal                                                                                                           |
+| No spinner, only occasional progress lines                           | Output is redirected, or the script is not running in a normal console window. Run it directly in a PowerShell window                                |
+| `Only N GB free on the work drive`                                   | Free space or set `$WORK_DIR` to a folder on a bigger drive                                                                                          |
+| Path-length warning                                                  | Set `$WORK_DIR` to a short path such as `C:\bld`                                                                                                     |
+| `winget is not available`                                            | Install "App Installer" from the Microsoft Store, or install the missing tool by hand                                                                |
+| An installer was declined or never appeared                          | Run the script again and accept the UAC prompt. Check `build\logs\02-install-*.log`                                                                  |
+| `Windows reports a pending restart`                                  | Restart the computer, then run the script again                                                                                                      |
+| `The throw-away server did not start`                                | PostgreSQL will not run with administrator rights. The script starts it through `pg_ctl`, which handles this; check `build\logs\07-smoke-server.log` |
+| VectorChord build fails with an out-of-memory error                  | Give the VM more RAM (8 GB is comfortable). The script already retries once with thin LTO                                                            |
+| `A PostgreSQL 19 folder with headers and postgres.lib was not found` | Extract the PostgreSQL 19 Windows x64 binaries zip, copy the `pgsql` folder to `C:\pg19`, or set `$POSTGRESQL_ROOT`                                  |
+| `The MSVC compiler (cl.exe) is not an x64 compiler`                  | Run from a normal 64-bit PowerShell window                                                                                                           |
+| `The Windows SDK libraries (kernel32.lib) were not found`            | Add a "Windows 11 SDK" component in the Visual Studio Installer                                                                                      |
 
 ---
 
 ## 7. Roadmap
 
-| Stage | Content | State |
-|---|---|---|
-| 1 | Configuration, progress display, logging, preflight | done |
-| 2 | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust), load the x64 environment, find the PostgreSQL folder | done, verified |
-| 3 | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support, install the matching `cargo-pgrx` | done, verified |
-| 4 | Build pgvector (staged under `build\pg19`, nothing installed into PostgreSQL) | done, verified |
-| 5 | Build VectorChord (retries with a lighter link profile if the first build fails) | done, verified (6 to 11 minutes on 2 cores) |
-| 6 | Package two zips, smoke test on a throw-away cluster, summary and install commands | done, verified |
+| Stage | Content                                                                                                                           | State                                       |
+| ----- | --------------------------------------------------------------------------------------------------------------------------------- | ------------------------------------------- |
+| 1     | Configuration, progress display, logging, preflight                                                                               | done                                        |
+| 2     | Check and install dependencies (Git, Visual Studio Build Tools, LLVM, Rust), load the x64 environment, find the PostgreSQL folder | done, verified                              |
+| 3     | Resolve the latest pgvector and VectorChord tags, check PostgreSQL support, install the matching `cargo-pgrx`                     | done, verified                              |
+| 4     | Build pgvector (staged under `build\pg19`, nothing installed into PostgreSQL)                                                     | done, verified                              |
+| 5     | Build VectorChord (retries with a lighter link profile if the first build fails)                                                  | done, verified (6 to 11 minutes on 2 cores) |
+| 6     | Package two zips, smoke test on a throw-away cluster, summary and install commands                                                | done, verified                              |
 
 ---
 
