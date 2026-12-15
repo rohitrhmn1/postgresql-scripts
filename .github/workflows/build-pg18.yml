@@ -1,0 +1,90 @@
+name: Build pgvector and VectorChord (PostgreSQL 18)
+
+on:
+  workflow_dispatch:
+    inputs:
+      publish:
+        description: Publish a GitHub release when the build passes
+        type: boolean
+        default: true
+      pg_zip_url:
+        description: PostgreSQL 18 Windows x64 binaries zip
+        default: https://get.enterprisedb.com/postgresql/postgresql-18.7-1-windows-x64-binaries.zip
+
+permissions:
+  contents: write # create the release and tag
+  id-token: write # build provenance attestation
+  attestations: write
+  artifact-metadata: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Get PostgreSQL 18 binaries
+        timeout-minutes: 15
+        shell: powershell
+        env:
+          PG_ZIP_URL: ${{ inputs.pg_zip_url }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP 'pg.zip'
+          $watch = [Diagnostics.Stopwatch]::StartNew()
+          # curl.exe is far faster than Invoke-WebRequest in Windows PowerShell 5.1 (no progress-bar overhead)
+          curl.exe --fail --location --retry 3 --silent --show-error --output $zip $env:PG_ZIP_URL
+          if ($LASTEXITCODE -ne 0) { throw "Download failed (curl exit code $LASTEXITCODE)" }
+          '{0:N0} MB downloaded in {1:N0} s' -f ((Get-Item $zip).Length / 1MB), $watch.Elapsed.TotalSeconds
+          # extract only what the build needs (skips pgAdmin and docs); use Windows' own bsdtar, not Git's GNU tar
+          New-Item -ItemType Directory -Path C:\pgx -Force | Out-Null
+          & "$env:SystemRoot\System32\tar.exe" -xf $zip -C C:\pgx pgsql/bin pgsql/include pgsql/lib pgsql/share
+          if ($LASTEXITCODE -ne 0) { throw "Extraction failed (tar exit code $LASTEXITCODE)" }
+          Move-Item C:\pgx\pgsql C:\pg18
+          & C:\pg18\bin\pg_config.exe --version
+          'Ready in {0:N0} s' -f $watch.Elapsed.TotalSeconds
+
+      - name: Build, package and smoke-test
+        shell: powershell
+        run: .\build-pg-vector-vectorchord-pg18.ps1 -NoColor
+
+      - name: Attest build provenance
+        uses: actions/attest@v4
+        with:
+          subject-path: |
+            build/pg-vector-pg18.zip
+            build/pg-vectorchord-pg18.zip
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: pg18-windows-x64
+          path: |
+            build/pg-vector-pg18.zip
+            build/pg-vectorchord-pg18.zip
+            build/pg18/build-info.json
+            build/pg18/INSTALL-pg18.txt
+
+      - uses: actions/upload-artifact@v7
+        if: always()
+        with:
+          name: build-logs
+          path: build/logs/
+
+      - name: Publish release
+        if: ${{ inputs.publish }}
+        shell: powershell
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          $i = Get-Content build\pg18\build-info.json -Raw | ConvertFrom-Json
+          $tag = 'pg18-pgvector-{0}-vchord-{1}' -f $i.pgvector.version, $i.vectorchord.version
+          $hashes = ($i.files | ForEach-Object { '- {0}: {1}' -f $_.name, $_.sha256 }) -join "`n"
+          $notes = "Windows x64 builds for PostgreSQL 18, built in GitHub Actions run $env:GITHUB_RUN_ID.`n`n" +
+                   "pgvector $($i.pgvector.version) (commit $($i.pgvector.commit))`n" +
+                   "VectorChord $($i.vectorchord.version) (commit $($i.vectorchord.commit))`n`n" +
+                   "SHA-256`n$hashes`n`n" +
+                   "Verify provenance: gh attestation verify <zip> --repo $env:GITHUB_REPOSITORY`n`n" +
+                   "The DLLs are unsigned, so Windows may warn. See INSTALL-pg18.txt."
+          gh release create $tag build\pg-vector-pg18.zip build\pg-vectorchord-pg18.zip build\pg18\build-info.json `
+            --title "PostgreSQL 18: pgvector $($i.pgvector.version), VectorChord $($i.vectorchord.version)" --notes $notes
